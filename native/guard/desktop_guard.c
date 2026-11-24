@@ -47,16 +47,19 @@
 #define WSS_ENTRY_PREFIX_BYTES {0x55,0x56,0x57,0x53,0x48,0x83,0xec,0x68}
 #endif
 #ifndef WSS_SUCCESS_TAG
-#define WSS_SUCCESS_TAG 0x1c
+#define WSS_SUCCESS_TAG 0x1cULL
 #endif
 #ifndef WSS_DENIED_TAG
-#define WSS_DENIED_TAG 0x0d
+#define WSS_DENIED_TAG 0x0dULL
 #endif
 #ifndef HTTP_DENIED_TAG
-#define HTTP_DENIED_TAG 3
+#define HTTP_DENIED_TAG 3ULL
+#endif
+#ifndef API_ERROR_BUILD_TAG
+#define API_ERROR_BUILD_TAG 10ULL
 #endif
 #ifndef API_ERROR_DENIED_TAG
-#define API_ERROR_DENIED_TAG 25
+#define API_ERROR_DENIED_TAG 25ULL
 #endif
 #ifndef HTTP_EMPTY_ERROR_STRING
 #define HTTP_EMPTY_ERROR_STRING 0
@@ -168,14 +171,14 @@ static void *api_error_map_gate(void *result, void *error) {
     if (readable(value, 32)) {
         uintptr_t tag = 0, capacity = 0, pointer = 0, length = 0;
         memcpy(&tag, value, 8);
-        if (tag == 10) {
+        if (tag == (uintptr_t)(API_ERROR_BUILD_TAG)) {
             memcpy(&capacity, value + 8, 8);
             memcpy(&pointer, value + 16, 8);
             memcpy(&length, value + 24, 8);
             if (length == sizeof(DENY_SENTINEL) - 1 && capacity >= length &&
                 readable((void *)pointer, length) &&
                 !memcmp((void *)pointer, DENY_SENTINEL, length)) {
-                tag = API_ERROR_DENIED_TAG;
+                tag = (uintptr_t)(API_ERROR_DENIED_TAG);
                 memcpy(value, &tag, 8);
                 converted = 1;
             }

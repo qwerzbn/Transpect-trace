@@ -61,6 +61,10 @@ def file_sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _is_u64_int(value) -> bool:
+    return type(value) is int and 0 <= value <= 0xFFFFFFFFFFFFFFFF
+
+
 def _validate_pin(pin: dict, origin: Path) -> dict:
     try:
         code = pin["backend"].get("code_sha256")
@@ -73,11 +77,14 @@ def _validate_pin(pin: dict, origin: Path) -> dict:
               and all(int(pin["hooks"][name]["rva"], 16) > 0
                       and len(bytes.fromhex(pin["hooks"][name]["prefix_hex"])) >= 8
                       for name in HOOK_NAMES)
-              and all(isinstance(pin["abi"][key], int)
+              and all(_is_u64_int(pin["abi"][key])
                       for key in ("http_denied_tag", "wss_success_tag", "wss_denied_tag"))
               and ("api_error_denied_tag" not in pin["abi"]
                    or (type(pin["abi"]["api_error_denied_tag"]) is int
-                       and 0 < pin["abi"]["api_error_denied_tag"] <= 255)))
+                       and 0 < pin["abi"]["api_error_denied_tag"] <= 255))
+              and ("api_error_build_tag" not in pin["abi"]
+                   or (type(pin["abi"]["api_error_build_tag"]) is int
+                       and 0 <= pin["abi"]["api_error_build_tag"] <= 255)))
     except (KeyError, TypeError, ValueError, AttributeError):
         ok = False
     if not ok:
@@ -85,7 +92,38 @@ def _validate_pin(pin: dict, origin: Path) -> dict:
     return pin
 
 
-def load_pins(directory: Path = PIN_DIR, local_directory: Path | None = None) -> dict[str, dict]:
+def auto_adapted_pin_valid(pin: dict, *, root: Path = ROOT) -> bool:
+    """Verify integrity of a locally auto-adapted Codex pin (sources + evidence)."""
+    meta = pin.get("auto_adapted")
+    if meta is None:
+        return True
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("schema") != "transpect.desktop-guard.auto-adapted/1.0":
+        return False
+    if meta.get("binary_sha256") != pin["backend"]["sha256"]:
+        return False
+    if meta.get("sources") != native_digest(root):
+        return False
+    evidence_name = meta.get("evidence")
+    evidence_sha = meta.get("evidence_sha256")
+    pin_path = pin.get("_path")
+    if not (isinstance(evidence_name, str) and isinstance(evidence_sha, str) and pin_path):
+        return False
+    evidence_path = Path(pin_path).parent / "evidence" / evidence_name
+    try:
+        if not evidence_path.is_file() or file_sha256(evidence_path) != evidence_sha:
+            return False
+        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(evidence, dict)
+            and evidence.get("passed") is True
+            and evidence.get("binary_sha256") == pin["backend"]["sha256"])
+
+
+def load_pins(directory: Path = PIN_DIR, local_directory: Path | None = None,
+              *, root: Path = ROOT) -> dict[str, dict]:
     """Supported backends keyed by image SHA-256.
 
     `directory` holds the validated pins shipped with the repository;
@@ -103,6 +141,8 @@ def load_pins(directory: Path = PIN_DIR, local_directory: Path | None = None) ->
                 raise ValueError(f"candidate pin cannot be loaded by the desktop guard: {path.name}")
             pin = _validate_pin(value, path)
             pin = {**pin, "_path": path, "_sha256": normalized_sha256(path)}
+            if "auto_adapted" in pin and not auto_adapted_pin_valid(pin, root=root):
+                continue
             pins.setdefault(pin["backend"]["sha256"], pin)
     if not pins:
         raise ValueError(f"no desktop guard pins in {directory}")
@@ -224,6 +264,14 @@ def check_backend(pin: dict, backend: Path, image_sha256: str | None = None) -> 
             raise ValueError(f"{name} hook entry bytes differ from the pin")
 
 
+def _c_u64_dec(value: int) -> str:
+    return f"0x{value:x}ULL" if value > 0xFFFFFFFF else str(value)
+
+
+def _c_u64_hex(value: int) -> str:
+    return f"0x{value:x}ULL" if value > 0xFFFFFFFF else f"0x{value:x}"
+
+
 def compile_defines(pin: dict) -> list[str]:
     def prefix(name: str, hook: str) -> str:
         data = bytes.fromhex(pin["hooks"][hook]["prefix_hex"])
@@ -233,10 +281,11 @@ def compile_defines(pin: dict) -> list[str]:
     return ["-DJSMN_PARENT_LINKS", "-DTTRACE_FAIL_STOP_DENY=0",
             "-DTTRACE_GRACEFUL_LEASE=1", "-DTTRACE_NONRETRY_DENY_LAB=1",
             "-DHTTP_EMPTY_ERROR_STRING=0",
-            f"-DHTTP_DENIED_TAG={abi['http_denied_tag']}",
-            f"-DWSS_SUCCESS_TAG=0x{abi['wss_success_tag']:x}",
-            f"-DWSS_DENIED_TAG={abi['wss_denied_tag']}",
+            f"-DHTTP_DENIED_TAG={_c_u64_dec(abi['http_denied_tag'])}",
+            f"-DWSS_SUCCESS_TAG={_c_u64_hex(abi['wss_success_tag'])}",
+            f"-DWSS_DENIED_TAG={_c_u64_dec(abi['wss_denied_tag'])}",
             f"-DAPI_ERROR_DENIED_TAG={abi.get('api_error_denied_tag', 25)}",
+            f"-DAPI_ERROR_BUILD_TAG={abi.get('api_error_build_tag', 10)}",
             f"-DHTTP_RVA={hooks['http']['rva']}", f"-DWSS_RVA={hooks['wss']['rva']}",
             f"-DDROP_HEADERS_RVA={hooks['drop_headers']['rva']}",
             f"-DAPI_ERROR_MAP_RVA={hooks['api_error_map']['rva']}",
@@ -256,8 +305,7 @@ def native_digest(root: Path = ROOT) -> dict[str, str]:
 
 
 def build_key(pin: dict, digest: dict[str, str]) -> str:
-    material = json.dumps({"pin": pin["_sha256"], "sources": digest,
-                           "defines": compile_defines(pin)}, sort_keys=True)
+    material = json.dumps({"sources": digest, "defines": compile_defines(pin)}, sort_keys=True)
     return hashlib.sha256(material.encode()).hexdigest()[:12]
 
 
@@ -302,9 +350,42 @@ def ensure_dll(pin: dict, backend: Path | None = None, *, root: Path = ROOT,
 
 
 def installed_backends() -> list[Path]:
-    """Codex desktop backends present on disk, for building before Codex starts."""
+    """Codex desktop backends present on disk, for building/adapting before Codex starts."""
+    found: list[Path] = []
+    seen: set[str] = set()
+    candidates: list[Path] = []
+    for root in installed_packages().values():
+        candidates.append(root / "app" / "resources" / "codex.exe")
     base = Path(os.environ.get("LOCALAPPDATA", "")) / "OpenAI" / "Codex" / "bin"
-    return sorted(base.glob("*/codex.exe")) if base.is_dir() else []
+    if base.is_dir():
+        candidates.extend(sorted(base.glob("*/codex.exe")))
+    for path in candidates:
+        try:
+            if not path.is_file():
+                continue
+            key = ntpath.normcase(str(path.resolve()))
+        except OSError:
+            continue
+        if key not in seen:
+            seen.add(key)
+            found.append(path)
+    return found
+
+
+def _is_own_descendant(pid: int, parent_map: dict[int, int]) -> bool:
+    """True when ``pid`` is a child/descendant of this supervisor (e.g. adapt self-verify probes)."""
+    me = os.getpid()
+    cur = parent_map.get(pid)
+    for _ in range(16):
+        if cur is None or cur <= 0:
+            return False
+        if cur == me:
+            return True
+        nxt = parent_map.get(cur)
+        if nxt == cur:
+            return False
+        cur = nxt
+    return False
 
 
 # --------------------------------------------------------------------------
@@ -742,13 +823,20 @@ def create_desktop_engine(config):
 
 
 class Supervisor:
+    _ADAPT_FAIL_COOLDOWN_S = 120.0
+
     def __init__(self, *, state_dir: Path = STATE_DIR, pins_dir: Path = PIN_DIR,
-                 poll_seconds: float = 0.25, log: Callable[[str], None] = print):
+                 poll_seconds: float = 0.25, log: Callable[[str], None] = print,
+                 deep_adapt: bool | None = None):
         self.state_dir, self.poll, self.log = Path(state_dir), poll_seconds, log
         self.local_pins_dir = self.state_dir / "pins"
         self.pins = load_pins(pins_dir, self.local_pins_dir)
         self.hashes = ImageHashCache()
         self.adapt_lock = threading.RLock()
+        self.deep_adapt = (os.environ.get("TTRACE_DESKTOP_AUTO_ADAPT", "1") != "0"
+                           if deep_adapt is None else bool(deep_adapt))
+        self._adapting: dict[str, threading.Thread] = {}
+        self._adapt_failed: dict[str, tuple[float, str]] = {}
         self.seen_packages: set[str] = set()
         self.backends: dict[tuple[int, int], BackendStatus] = {}
         self.controllers: dict[tuple[int, int], BackendController] = {}
@@ -758,12 +846,73 @@ class Supervisor:
         self.started = datetime.now()
         self.run_dir = self.state_dir / "runs" / self.started.strftime("%Y%m%d-%H%M%S")
 
+    def _start_deep_adapt(
+        self, image: Path, sha: str, package_full_name: str | None = None,
+    ) -> tuple[bool, str]:
+        """Launch single-flight multi-tier reverse-engineering & isolated self-verification."""
+        with self.adapt_lock:
+            if sha in self.pins:
+                return False, ""
+            failed = self._adapt_failed.get(sha)
+            if failed and (time.monotonic() - failed[0]) < self._ADAPT_FAIL_COOLDOWN_S:
+                return False, failed[1]
+            for stale_sha, worker in list(self._adapting.items()):
+                if not worker.is_alive():
+                    self._adapting.pop(stale_sha, None)
+            if any(worker.is_alive() for worker in self._adapting.values()):
+                return True, ""
+
+            def _worker() -> None:
+                from . import desktop_adapt
+                try:
+                    result = desktop_adapt.adapt_desktop_binary(
+                        image,
+                        package_full_name=package_full_name,
+                        local_pins_dir=self.local_pins_dir,
+                        log=self.log,
+                    )
+                    if result.success and result.pin is not None and result.dll_path is not None:
+                        with self.adapt_lock:
+                            self.pins[sha] = result.pin
+                            self.dlls[sha] = result.dll_path
+                            self._adapt_failed.pop(sha, None)
+                        self._backup(result.pin, image)
+                    else:
+                        err = result.error or "多级自动逆向适配未通过隔离自验"
+                        with self.adapt_lock:
+                            self._adapt_failed[sha] = (time.monotonic(), err)
+                        self.log(f"自动逆向适配失败（{sha[:12]}…）：{err}")
+                except Exception as error:
+                    err = f"{type(error).__name__}: {error}"
+                    with self.adapt_lock:
+                        self._adapt_failed[sha] = (time.monotonic(), err)
+                    self.log(f"自动逆向适配异常（{sha[:12]}…）：{err}")
+                finally:
+                    with self.adapt_lock:
+                        self._adapting.pop(sha, None)
+
+            thread = threading.Thread(target=_worker, name=f"codex-adapt-{sha[:8]}", daemon=True)
+            self._adapting[sha] = thread
+            thread.start()
+            return True, ""
+
     def _prepare(self) -> None:
         from ..protect.codex_hook_gate import GateConfig
         self.user_sid = current_user_sid()
         for backend in installed_backends():
             try:
-                self.adapt(backend)
+                pin = self.adapt(backend)
+                if pin is None and self.deep_adapt and backend.is_file():
+                    sha = self.hashes.sha256(str(backend))
+                    pkg = self._package_of(sha)
+                    if pkg:
+                        self.seen_packages.add(pkg)
+                    started, err = self._start_deep_adapt(backend, sha, pkg)
+                    if started:
+                        self.log(f"检测到新版本后端 {backend.name}（{sha[:12]}…），"
+                                 f"已在后台启动多级自动逆向重定位与隔离自验…")
+                    elif err:
+                        self.log(f"后端 {backend} 自动适配未就绪：{err}")
             except Exception as error:  # a broken leftover must not stop the guard
                 self.log(f"后端 {backend} 适配失败：{type(error).__name__}: {error}")
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -852,14 +1001,22 @@ class Supervisor:
         try:
             if not image.is_file():
                 return
-            known = self.hashes.sha256(str(image)) in self.pins
+            sha = self.hashes.sha256(str(image))
+            known = sha in self.pins
             pin = self.adapt(image, name)
         except Exception as error:
             self.log(f"安装包 {package_version(name)} 适配失败：{type(error).__name__}: {error}")
             return
         if pin is None:
-            self.log(f"安装包 {package_version(name)} 的代码与已验证版本不同，无法自动适配；"
-                     f"该版本启动后不会接入防护")
+            if self.deep_adapt and image.is_file():
+                started, err = self._start_deep_adapt(image, sha, name)
+                if started:
+                    self.log(f"安装包 {package_version(name)} 代码有变化，已启动多级自动逆向重定位与隔离自验…")
+                else:
+                    self.log(f"安装包 {package_version(name)} 自动适配失败：{err}")
+            else:
+                self.log(f"安装包 {package_version(name)} 的代码与已验证版本不同，无法自动适配；"
+                         f"该版本启动后不会接入防护")
         elif not known:
             self.log(f"安装包 {package_version(name)} 已预先完成适配，Codex 启动后即可接入")
 
@@ -876,22 +1033,38 @@ class Supervisor:
                 or not is_local_app_server(details["command_line"])):
             return
         key = (pid, details["creation_filetime"])
-        if key in self.backends:
+        existing = self.backends.get(key)
+        if existing is not None and (existing.state != "ADAPTING" or key in self.controllers):
             return
-        status = BackendStatus(pid, details["creation_filetime"])
+        status = existing or BackendStatus(pid, details["creation_filetime"])
         self.backends[key] = status
         try:
             sha = self.hashes.sha256(details["image_path"])
         except OSError as error:
             status.state, status.detail = "FAILED", f"cannot hash backend: {error}"
             return
+        image_path = Path(details["image_path"])
         try:
-            pin = self.adapt(Path(details["image_path"]))
+            pin = self.adapt(image_path)
         except Exception as error:
             status.state, status.detail = "FAILED", f"适配失败：{type(error).__name__}: {error}"
             self.log(f"[Codex {pid}] {status.detail}")
             return
         if pin is None:
+            if self.deep_adapt and image_path.is_file():
+                started, err = self._start_deep_adapt(image_path, sha, self._package_of(sha))
+                if started:
+                    if status.state != "ADAPTING":
+                        status.state = "ADAPTING"
+                        status.detail = (f"后端 SHA-256 {sha[:12]}… 正在多级自动逆向重定位与隔离自验，"
+                                         f"通过后自动热接入")
+                        self.log(f"[Codex {pid}] 发现新版本后端（{sha[:12]}…），"
+                                 f"正在后台自动逆向重定位与隔离自验…")
+                    return
+                status.state = "UNSUPPORTED_VERSION"
+                status.detail = f"后端 SHA-256 {sha[:12]}… 自动适配失败：{err}"
+                self.log(f"[Codex {pid}] 告警：自动适配未通过，未接入防护（{err}）")
+                return
             status.state = "UNSUPPORTED_VERSION"
             status.detail = f"后端 SHA-256 {sha[:12]}… 的代码与已验证版本不同"
             supported = ", ".join(sorted({p["codex_desktop_version"] for p in self.pins.values()}))
@@ -899,6 +1072,8 @@ class Supervisor:
                      f"代码与已验证版本不同，需要人工适配；请暂缓在其他电脑上推送此版本。"
                      f"已支持：{supported}")
             return
+        status.state = "STARTING"
+        status.detail = ""
         controller = BackendController(details, self.dlls[sha], self.engine, self.results,
                                        self.run_dir, status, self.log)
         self.controllers[key] = controller
@@ -906,14 +1081,17 @@ class Supervisor:
         controller.start()
 
     def state(self) -> dict:
+        with self.adapt_lock:
+            pins_snapshot = list(self.pins.values())
+            adapting = sorted(sha[:12] for sha, worker in self._adapting.items() if worker.is_alive())
         return {"schema": STATE_SCHEMA, "supervisor_pid": os.getpid(),
                 "started_at": self.started.isoformat(timespec="seconds"),
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
                 "run_dir": str(self.run_dir),
-                "supported_versions": sorted({p["codex_desktop_version"]
-                                              for p in self.pins.values()}),
-                "adapted_versions": sorted({p["codex_desktop_version"] for p in self.pins.values()
-                                            if "derived_from" in p}),
+                "supported_versions": sorted({p["codex_desktop_version"] for p in pins_snapshot}),
+                "adapted_versions": sorted({p["codex_desktop_version"] for p in pins_snapshot
+                                            if "derived_from" in p or "auto_adapted" in p}),
+                "adapting": adapting,
                 "backends": [vars(status) for status in self.backends.values()]}
 
     def run(self) -> None:
@@ -933,17 +1111,20 @@ class Supervisor:
             last_write = last_packages = 0.0
             known: set[int] = set()
             while not self.stop.is_set() and self.k.WaitForSingleObject(stop_event, 0) != 0:
-                current = {pid for pid, _parent, exe in list_processes()
-                           if exe.lower() == "codex.exe"}
-                # A PID is examined once while it lives; a reused PID reappears
-                # only after it left the list, and is then examined again.
-                for pid in sorted(current - known):
+                rows = list_processes()
+                parent_map = {pid: parent for pid, parent, _exe in rows}
+                current = {pid for pid, _parent, exe in rows
+                           if exe.lower() == "codex.exe" and not _is_own_descendant(pid, parent_map)}
+                # Re-consider newly seen PIDs plus live backends waiting on background auto-adapt.
+                adapting_pids = {pid for (pid, _birth), status in self.backends.items()
+                                 if pid in current and status.state == "ADAPTING"}
+                for pid in sorted((current - known) | adapting_pids):
                     self._consider(pid)
                 for (pid, _birth), status in self.backends.items():
                     # Controllers report their own exit; a backend that was
                     # never attached is marked here once its process is gone.
                     if pid not in current and status.state in (
-                            "FAILED", "UNSUPPORTED_VERSION", "STARTING"):
+                            "FAILED", "UNSUPPORTED_VERSION", "STARTING", "ADAPTING"):
                         status.detail = f"进程已退出（{status.detail or status.state}）"
                         status.state = "EXITED"
                 known = current

@@ -77,6 +77,10 @@ def status() -> int:
         return 1
     print(f"防护：{'运行中' if running else '未运行'}（启动于 {state['started_at']}）")
     print(f"支持的 Codex 版本：{', '.join(state['supported_versions'])}")
+    if state.get("adapted_versions"):
+        print(f"本地自动适配版本：{', '.join(state['adapted_versions'])}")
+    if state.get("adapting"):
+        print(f"后台自动适配中：{', '.join(state['adapting'])}")
     print(f"记录目录：{state['run_dir']}")
     live = [row for row in state["backends"] if row["state"] not in ("EXITED",)]
     if not live:
@@ -85,6 +89,25 @@ def status() -> int:
         counts = f"请求 {row['requests']}，放行 {row['allowed']}，拒绝 {row['denied']}"
         detail = f"  {row['detail']}" if row["detail"] else ""
         print(f"  Codex {row['pid']}: {row['state']}  {counts}{detail}")
+    return 0
+
+
+def adapt(exe: str, force: bool) -> int:
+    from transpect_trace.guard import desktop_adapt
+
+    target = Path(exe) if exe else None
+    if target is None:
+        installed = svc.installed_backends()
+        if not installed:
+            print("未找到本机已安装的 Codex 后端，请使用 --exe 指定 codex.exe 路径")
+            return 1
+        target = installed[0]
+    result = desktop_adapt.adapt_desktop_binary(target, force=force, log=_console_log)
+    if not result.success:
+        print(f"自动适配失败：{result.error}")
+        return 1
+    print(f"自动适配成功：{result.version} ({result.backend_version}) "
+          f"[{result.tier}/{result.method}] pin={result.pin_path} dll={result.dll_path}")
     return 0
 
 
@@ -142,6 +165,9 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command")
     run = commands.add_parser("start", help="启动防护（默认）")
     run.add_argument("--background", action="store_true", help="无窗口运行，日志写入文件")
+    adapt_cmd = commands.add_parser("adapt", help="自动逆向重定位并隔离自验 Codex 后端")
+    adapt_cmd.add_argument("--exe", default="", help="目标 codex.exe 路径（默认使用本机已安装版本）")
+    adapt_cmd.add_argument("--force", action="store_true", help="忽略已有 pin 强制重新适配与自验")
     for name, text in (("stop", "停止防护"), ("status", "查看状态"), ("build", "仅构建 DLL"),
                        ("install", "登录自启并后台启动"), ("uninstall", "取消登录自启并停止")):
         commands.add_parser(name, help=text)
@@ -149,6 +175,8 @@ def main() -> int:
     command = args.command or "start"
     if command == "start":
         return start(getattr(args, "background", False))
+    if command == "adapt":
+        return adapt(getattr(args, "exe", ""), getattr(args, "force", False))
     return {"stop": stop, "status": status, "build": build,
             "install": install, "uninstall": uninstall}[command]()
 

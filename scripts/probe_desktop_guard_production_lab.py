@@ -44,9 +44,15 @@ from transpect_trace.protect.native_collection import NativeCollectionEngine  # 
 SCHEMA = "transpect.desktop-guard-production-lab/1.0"
 
 
-def run(backend: Path, output: Path, transport: str) -> dict:
-    pins = svc.load_pins()
-    pin = pins[svc.file_sha256(backend)]
+def run(backend: Path, output: Path, transport: str, *,
+        pin_path: Path | None = None) -> dict:
+    if pin_path is not None:
+        raw = json.loads(Path(pin_path).read_text(encoding="utf-8"))
+        pin = {**svc._validate_pin(raw, Path(pin_path)),
+               "_path": Path(pin_path), "_sha256": svc.normalized_sha256(Path(pin_path))}
+    else:
+        pins = svc.load_pins(svc.PIN_DIR, svc.STATE_DIR / "pins")
+        pin = pins[svc.file_sha256(backend)]
     dll = svc.ensure_dll(pin, backend)
     marker = f"TTRACE_PROD_LAB_{uuid4().hex}"
     case_dir = output / transport
@@ -206,10 +212,13 @@ def main() -> int:
     parser.add_argument("--backend", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--transports", default="http,wss")
+    parser.add_argument("--pin", type=Path, default=None,
+                        help="optional explicit candidate pin JSON for auto-adapt verification")
     args = parser.parse_args()
     ok = True
     for transport in args.transports.split(","):
-        report = run(args.backend.resolve(), args.output.resolve(), transport)
+        report = run(args.backend.resolve(), args.output.resolve(), transport,
+                     pin_path=args.pin.resolve() if args.pin else None)
         ok &= report["validated"]
         print(transport, "validated" if report["validated"] else "FAILED")
         for row in report["phases"]:

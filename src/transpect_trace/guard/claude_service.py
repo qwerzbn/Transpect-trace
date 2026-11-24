@@ -839,7 +839,7 @@ class ClaudeSupervisor:
             return
         key = (pid, details["creation_filetime"])
         previous = self.processes.get(key)
-        if previous and previous.state not in ("ATTACH_DISABLED", "ADAPTING"):
+        if previous and (previous.state not in ("ATTACH_DISABLED", "ADAPTING") or key in self.controllers):
             return
         status = previous or ClaudeProcessStatus(pid, key[1], details["image_path"])
         self.processes[key] = status
@@ -889,6 +889,8 @@ class ClaudeSupervisor:
         except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
             status.state, status.detail = "FAILED", f"固定版核验或构建失败：{error}"
             return
+        status.state = "ATTACHING"
+        status.detail = ""
         controller = ClaudeController(details, dll, self.engine, self.run_dir, status, self.log)
         self.controllers[key] = controller
         self.log(f"[Claude {pid}] 发现已验证 npm 版 {pin['claude_code_version']}，正在接入")
