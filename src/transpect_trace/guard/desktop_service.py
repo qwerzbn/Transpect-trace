@@ -664,6 +664,10 @@ class _DecisionLog:
                             for rule in record.get("matched_rule_ids") or ()})
             self._on_decision(request, decision, rules,
                               (time.perf_counter() - began) * 1000)
+        elif request.kind == "network.egress":
+            rules = list((row or {}).get("matched_rule_ids") or ())
+            self._on_decision(request, decision, rules,
+                              (time.perf_counter() - began) * 1000)
         return decision, row
 
 

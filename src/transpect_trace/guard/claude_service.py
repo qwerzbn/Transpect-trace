@@ -67,12 +67,13 @@ def load_pin(path: Path | None = None) -> dict:
     try:
         binary = pin["binary"]
         hooks = pin["hooks"]
+        has_dual_layer = {"ssl_write", "err_put_error", "tls_seal_record"} <= set(hooks)
         valid = (pin["schema"] == PIN_SCHEMA
                  and bool(VERSION.fullmatch(pin.get("claude_code_version", "")))
                  and binary["name"] == "claude.exe"
                  and bool(SHA256.fullmatch(binary["sha256"]))
                  and isinstance(hooks, dict) and bool(hooks)
-                 and "request" in hooks)
+                 and ("request" in hooks or has_dual_layer))
         for name, hook in hooks.items():
             prefix = bytes.fromhex(hook["prefix_hex"])
             valid = (valid and bool(HOOK_NAME.fullmatch(name))
@@ -105,6 +106,7 @@ def auto_adapt_source_hashes(root: Path = ROOT) -> dict[str, str]:
         root / "scripts" / "probe_claude_pii_scenarios.py",
         root / "scripts" / "probe_claude_multiturn.py",
         root / "scripts" / "probe_claude_gzip_exact.py",
+        root / "scripts" / "probe_claude_dual_layer.py",
     ]
     return {path.relative_to(root).as_posix(): common.normalized_sha256(path)
             for path in paths}

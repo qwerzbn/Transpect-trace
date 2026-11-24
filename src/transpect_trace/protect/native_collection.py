@@ -607,9 +607,69 @@ class NativeCollectionEngine:
                                                 scrub_codex_denied_history=scrub_codex_denied_history)
         self.policy = SimpleNamespace(version=self.collector.policy_version)
 
+    def _evaluate_network_egress(self, request) -> tuple[GuardDecision, dict | None]:
+        """Inspect non-model outbound HTTP/WS/TCP/UDP traffic with the shared 4-layer DLP."""
+        began = time.perf_counter()
+        text = request.payload_utf8 or ""
+        _, engine = self.gate._prepare()
+        verdict = engine.inspect_text(text)
+        actionable = self.gate.actionable(verdict, ())
+        matched_rules = sorted(verdict.rule_ids)
+        # Also inspect JSON leaf strings (e.g. non-model JSON POST/PUT/WS bodies)
+        # so JSON-escaped secrets like `password=\"...\"` are caught cleanly.
+        json_candidate = text
+        sep_idx = text.find("\n\n")
+        if sep_idx >= 0:
+            json_candidate = text[sep_idx + 2:].strip()
+        elif text.lstrip().startswith(("{", "[")):
+            json_candidate = text.strip()
+        if json_candidate.startswith(("{", "[")):
+            try:
+                parsed = json.loads(json_candidate)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                from .codex_hook_gate import leaves
+                leaf_text = "\n".join(leaves(parsed))
+                if leaf_text:
+                    leaf_verdict = engine.inspect_text(leaf_text)
+                    leaf_action = self.gate.actionable(leaf_verdict, ())
+                    matched_rules = sorted(set(matched_rules) | set(leaf_verdict.rule_ids))
+                    if leaf_action == "BLOCK" or (leaf_action == "REVIEW" and actionable == "ALLOW"):
+                        actionable = leaf_action
+        elapsed_ms = (time.perf_counter() - began) * 1000
+        late = (time.perf_counter() - began) > DECISION_DEADLINE_SECONDS
+        allowed = (not late) and (actionable == "ALLOW" or self.gate.config.mode == "observe")
+        decision = "allow" if allowed else "deny"
+        reason = (_DEADLINE if late else "OK" if allowed else "SENSITIVE_NETWORK_EGRESS")
+        row = {
+            "route": "native",
+            "route_event": "network.egress",
+            "protocol": request.protocol,
+            "request_id": request.request_id,
+            "guard_session_id": request.guard_session_id,
+            "destination": request.destination,
+            "content_bytes": len(text.encode("utf-8", "surrogatepass")),
+            "actionable_decision": actionable,
+            "matched_rule_ids": matched_rules,
+            "decision": decision,
+            "action": actionable,
+            "reason": reason,
+            "elapsed_ms": round(elapsed_ms, 3),
+        }
+        return GuardDecision(
+            request_id=request.request_id,
+            decision=decision,
+            action="none" if allowed else "block_request",
+            reason=reason,
+            policy_version=self.policy.version,
+        ), row
+
     def evaluate(self, request) -> tuple[GuardDecision, dict | None]:
         if self.capture_only:
             raise ValueError("capture_only cannot serve pipe enforcement decisions")
+        if request.kind == "network.egress":
+            return self._evaluate_network_egress(request)
         if request.kind != "model.request":
             return GuardDecision(request_id=request.request_id, decision="allow", action="none",
                                  reason="CONTROL", policy_version=self.policy.version), None

@@ -22,9 +22,9 @@ class GuardRequest(BaseModel):
     guard_session_id: str = Field(min_length=1, max_length=96)
     pid: int = Field(gt=0)
     tid: int = Field(ge=0)
-    kind: Literal["model.request", "tool.exec", "native.initialize", "native.ready",
-                  "native.outcome"]
-    protocol: Literal["http", "wss", "process", "control"]
+    kind: Literal["model.request", "network.egress", "tool.exec", "native.initialize",
+                  "native.ready", "native.outcome"]
+    protocol: Literal["http", "wss", "tcp", "udp", "process", "control"]
     destination: str | None = None
     completeness: Literal["complete", "partial", "unknown"]
     payload_utf8: str
@@ -43,7 +43,11 @@ class GuardRequest(BaseModel):
 
     @model_validator(mode="after")
     def control_shape(self):
-        carries_payload = {"model.request": ("http", "wss"), "tool.exec": ("process",)}
+        carries_payload = {
+            "model.request": ("http", "wss"),
+            "network.egress": ("http", "wss", "tcp", "udp"),
+            "tool.exec": ("process",),
+        }
         if self.kind not in carries_payload and (self.protocol != "control" or self.payload_utf8):
             raise ValueError("control frames cannot carry a model payload")
         if self.kind in carries_payload and self.protocol not in carries_payload[self.kind]:

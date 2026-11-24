@@ -239,6 +239,7 @@
     "scripts/prepare_desktop_host.ps1",
     "scripts/probe_browser_business.py",
     "scripts/probe_business_scenarios.py",
+    "scripts/probe_claude_dual_layer.py",
     "scripts/probe_claude_gzip_exact.py",
     "scripts/probe_claude_inprocess_lab.py",
     "scripts/probe_claude_multiturn.py",

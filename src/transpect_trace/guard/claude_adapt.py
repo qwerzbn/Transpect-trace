@@ -43,7 +43,7 @@ import zipfile
 
 
 AUTO_ADAPT_SCHEMA = "transpect.claude-guard.auto-adapted/1.0"
-AUTO_ADAPT_SUITE_VERSION = "claude-auto-adapt/1"
+AUTO_ADAPT_SUITE_VERSION = "claude-auto-adapt/2"
 DEFAULT_SYMBOL_PATTERN = r"NewSocketHandler.*(?:5write|::write).*bun_http"
 SIGNATURE_LENGTHS = (16, 32, 64, 96)
 KNOWN_BUN_TAGS = {
@@ -61,6 +61,7 @@ VERIFY_CASES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("scenario4_block_continue", "scripts/probe_claude_multiturn.py", ("--test", "scenario4_block_continue", "--deny-mode", "returnfail")),
     ("scenario5_base64", "scripts/probe_claude_multiturn.py", ("--test", "scenario5_base64", "--deny-mode", "returnfail")),
     ("gzip_exact", "scripts/probe_claude_gzip_exact.py", ()),
+    ("dual_layer_egress", "scripts/probe_claude_dual_layer.py", ()),
 )
 AUTO_ADAPT_CASE_COUNT = len(VERIFY_CASES)
 
@@ -965,6 +966,180 @@ def locate_request_candidates(
 
 
 # --------------------------------------------------------------------------
+# Primary Tier: Pure-static BoringSSL dual-layer locator (SSL_write +
+# ERR_put_error + tls_seal_record + optional SSL_free)
+# --------------------------------------------------------------------------
+
+_LEA_RIP_RE = re.compile(rb"[\x48-\x4f]\x8d[\x05\x0d\x15\x1d\x25\x2d\x35\x3d]....", re.DOTALL)
+
+
+def _find_cstr_rva(rdata_bytes: bytes, rdata_rva: int, suffix: bytes) -> int | None:
+    pos = rdata_bytes.find(suffix)
+    if pos < 0:
+        return None
+    start = rdata_bytes.rfind(b"\x00", 0, pos) + 1
+    return rdata_rva + start
+
+
+def locate_boringssl_hooks(
+    binary: Path,
+    *,
+    log: Callable[[str], None] = lambda _m: None,
+) -> dict[str, dict[str, str]] | None:
+    """Locate BoringSSL ``SSL_write``, ``ERR_put_error``, ``tls_seal_record`` (and ``SSL_free``).
+
+    Purely static (~1.5s on a 387 MB Bun executable, zero Frida / zero network downloads):
+      - Anchors on BoringSSL's compiled-in ``ssl_lib.cc`` and ``tls_record.cc`` paths in ``.rdata``
+      - Matches immutable OpenSSL/BoringSSL ``ERR_put_error`` reason codes + vtable dispatch
+    """
+    try:
+        import capstone
+        from capstone import x86 as cs_x86
+    except ImportError:
+        return None
+
+    binary = Path(binary).resolve(strict=True)
+    pe = parse_pe(binary)
+    text_sec = pe.section(".text")
+    rdata_sec = pe.section(".rdata")
+    if text_sec is None or rdata_sec is None:
+        return None
+
+    rdata_bytes = section_bytes(binary, rdata_sec)
+    a_ssllib = _find_cstr_rva(rdata_bytes, rdata_sec.virtual_address, b"ssl_lib.cc")
+    a_tlsrec = _find_cstr_rva(rdata_bytes, rdata_sec.virtual_address, b"tls_record.cc")
+    if a_ssllib is None or a_tlsrec is None:
+        return None
+
+    log("[Claude adapt] BoringSSL 静态定位：扫描 ssl_lib.cc / tls_record.cc 锚点…")
+    text_bytes = section_bytes(binary, text_sec)
+    text_rva = text_sec.virtual_address
+    funcs = pdata_functions(binary, pe)
+    func_map = dict(funcs)
+
+    targets = {a_ssllib: "ssl_lib", a_tlsrec: "tls_record"}
+    min_a, max_a = min(targets) - 4, max(targets) + 4
+    by_key: dict[str, set[int]] = {"ssl_lib": set(), "tls_record": set()}
+    for match in _LEA_RIP_RE.finditer(text_bytes):
+        ins_rva = text_rva + match.start()
+        disp = struct.unpack_from("<i", text_bytes, match.start() + 3)[0]
+        tgt = ins_rva + 7 + disp
+        if min_a <= tgt <= max_a and tgt in targets:
+            fn = pdata_function_start(funcs, ins_rva)
+            if fn is not None:
+                by_key[targets[tgt]].add(fn)
+
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+
+    def disasm_fn(fn_rva: int) -> list:
+        end = func_map[fn_rva]
+        return list(md.disasm(text_bytes[fn_rva - text_rva:end - text_rva], pe.image_base + fn_rva))
+
+    # 1. Identify SSL_write and ERR_put_error inside ssl_lib.cc functions
+    ssl_write_rvas: list[int] = []
+    err_put_rva: int | None = None
+    for fn in sorted(by_key["ssl_lib"]):
+        insns = disasm_fn(fn)
+        reasons: set[int] = set()
+        has_vtable_48 = False
+        local_err_calls: list[int] = []
+        for idx, ins in enumerate(insns):
+            if (ins.mnemonic == "mov" and len(ins.operands) == 2
+                    and ins.operands[1].type == cs_x86.X86_OP_MEM
+                    and ins.operands[1].mem.disp == 0x48):
+                has_vtable_48 = True
+            if (ins.mnemonic == "lea" and len(ins.operands) == 2
+                    and ins.operands[1].type == cs_x86.X86_OP_MEM
+                    and ins.operands[1].mem.base == cs_x86.X86_REG_RIP):
+                tgt = (ins.address + ins.size + ins.operands[1].mem.disp) - pe.image_base
+                if tgt == a_ssllib:
+                    for k in range(max(0, idx - 5), min(len(insns), idx + 7)):
+                        ik = insns[k]
+                        if (ik.mnemonic == "mov" and len(ik.operands) == 2
+                                and ik.operands[1].type == cs_x86.X86_OP_IMM
+                                and ik.op_str.startswith("r8d,")):
+                            reasons.add(ik.operands[1].imm)
+                        if (k > idx and ik.mnemonic == "call" and ik.operands
+                                and ik.operands[0].type == cs_x86.X86_OP_IMM):
+                            local_err_calls.append(ik.operands[0].imm - pe.image_base)
+                            break
+        if {0x42, 0xd7, 0xe2} <= reasons and has_vtable_48:
+            ssl_write_rvas.append(fn)
+            if local_err_calls:
+                err_put_rva = local_err_calls[0]
+
+    # 2. Identify tls_seal_record inside tls_record.cc functions
+    seal_rvas: list[int] = []
+    for fn in sorted(by_key["tls_record"]):
+        insns = disasm_fn(fn)
+        reasons = set()
+        for idx, ins in enumerate(insns):
+            if (ins.mnemonic == "lea" and len(ins.operands) == 2
+                    and ins.operands[1].type == cs_x86.X86_OP_MEM
+                    and ins.operands[1].mem.base == cs_x86.X86_REG_RIP):
+                tgt = (ins.address + ins.size + ins.operands[1].mem.disp) - pe.image_base
+                if tgt == a_tlsrec:
+                    for k in range(max(0, idx - 5), min(len(insns), idx + 7)):
+                        ik = insns[k]
+                        if (ik.mnemonic == "mov" and len(ik.operands) == 2
+                                and ik.operands[1].type == cs_x86.X86_OP_IMM
+                                and ik.op_str.startswith("r8d,")):
+                            reasons.add(ik.operands[1].imm)
+        if {189, 200, 121} <= reasons:
+            seal_rvas.append(fn)
+
+    if len(ssl_write_rvas) != 1 or err_put_rva is None or len(seal_rvas) != 1:
+        log(f"[Claude adapt] BoringSSL 锚点不完整: ssl_write={ssl_write_rvas} "
+            f"err_put_error={err_put_rva} tls_seal_record={seal_rvas}")
+        return None
+
+    ssl_write_rva = ssl_write_rvas[0]
+    seal_rva = seal_rvas[0]
+
+    # 3. Optional SSL_free discovery: small null-checked function in [ssl_write - 0x4000, ssl_write)
+    #    called directly by one of SSL_write's callers (e.g. Bun's Zig TLS wrapper cleanup path).
+    ssl_free_rva: int | None = None
+    ssl_write_callers: set[int] = set()
+    for match in re.finditer(rb"[\xe8\xe9]....", text_bytes, re.DOTALL):
+        ins_rva = text_rva + match.start()
+        rel = struct.unpack_from("<i", text_bytes, match.start() + 1)[0]
+        if ins_rva + 5 + rel == ssl_write_rva:
+            caller = pdata_function_start(funcs, ins_rva)
+            if caller is not None:
+                ssl_write_callers.add(caller)
+    free_cands: set[int] = set()
+    for caller in ssl_write_callers:
+        for ins in disasm_fn(caller):
+            if ins.mnemonic == "call" and ins.operands and ins.operands[0].type == cs_x86.X86_OP_IMM:
+                callee = ins.operands[0].imm - pe.image_base
+                if callee in func_map and (ssl_write_rva - 0x4000) <= callee < ssl_write_rva:
+                    size = func_map[callee] - callee
+                    if 80 <= size <= 320:
+                        head = disasm_fn(callee)[:8]
+                        has_null_guard = any(
+                            head[i].mnemonic == "test" and head[i].op_str == "rcx, rcx"
+                            and i + 1 < len(head) and head[i + 1].mnemonic == "je"
+                            for i in range(len(head))
+                        )
+                        if has_null_guard:
+                            free_cands.add(callee)
+    if len(free_cands) == 1:
+        ssl_free_rva = next(iter(free_cands))
+
+    hooks: dict[str, dict[str, str]] = {
+        "ssl_write": {"rva": hex(ssl_write_rva), "prefix_hex": read_rva(binary, pe, ssl_write_rva, 16).hex()},
+        "err_put_error": {"rva": hex(err_put_rva), "prefix_hex": read_rva(binary, pe, err_put_rva, 16).hex()},
+        "tls_seal_record": {"rva": hex(seal_rva), "prefix_hex": read_rva(binary, pe, seal_rva, 16).hex()},
+    }
+    if ssl_free_rva is not None:
+        hooks["ssl_free"] = {"rva": hex(ssl_free_rva), "prefix_hex": read_rva(binary, pe, ssl_free_rva, 16).hex()}
+    log(f"[Claude adapt] BoringSSL 双层锚点命中: "
+        + " ".join(f"{k}={v['rva']}" for k, v in hooks.items()))
+    return hooks
+
+
+# --------------------------------------------------------------------------
 # Real-DLL isolated zero-egress self-verification & local pin stamping
 # --------------------------------------------------------------------------
 
@@ -1056,13 +1231,14 @@ def adapt_claude_binary(
         existing = svc.pin_for_binary(binary_sha, local_directory=local_pin_dir, root=root)
         if existing is not None:
             dll = svc.ensure_dll(existing, binary, root=root)
+            primary_hook = existing["hooks"].get("ssl_write") or existing["hooks"].get("request") or {}
             return AdaptResult(
                 success=True,
                 binary_sha256=binary_sha,
                 version=existing["claude_code_version"],
                 tier="cached",
                 method="existing_valid_pin",
-                rva=existing["hooks"]["request"]["rva"],
+                rva=primary_hook.get("rva", ""),
                 pin=existing,
                 pin_path=existing.get("_path"),
                 dll_path=dll,
@@ -1071,53 +1247,24 @@ def adapt_claude_binary(
     baselines = svc.load_all_pins(local_directory=local_pin_dir, root=root)
     log(f"[Claude adapt] 开始适配 {version} (SHA {binary_sha[:12]}…)，基线 pin 数={len(baselines)}")
 
-    # Auto-enrich baselines if any baseline matches the target or is already on disk
-    # (the shipped 2.1.317.json already carries embedded Tier-0/Tier-1 adapt metadata).
-    extra_caches = list(extra_cache_dirs)
-    env_cache = os.environ.get("TTRACE_ADAPT_CACHE")
-    if env_cache:
-        extra_caches.append(Path(env_cache))
-    if (root / "runs" / "adapt" / "cache").is_dir():
-        extra_caches.append(root / "runs" / "adapt" / "cache")
-
-    candidates = locate_request_candidates(
-        binary,
-        baselines,
-        cache_dir=cache_dir,
-        extra_cache_dirs=extra_caches,
-        allow_profile_download=allow_profile_download,
-        allow_dynamic_tier3=allow_dynamic_tier3,
-        log=log,
-    )
-    if not candidates:
-        return AdaptResult(
-            success=False,
-            binary_sha256=binary_sha,
-            version=version,
-            error="四级定位均未找到有效写侧 Hook 候选 RVA",
-        )
-
     pe = parse_pe(binary)
     attempts: list[dict] = []
     evidence_dir = local_pin_dir / "evidence"
     evidence_dir.mkdir(parents=True, exist_ok=True)
 
-    for candidate in candidates:
-        rva_hex = f"0x{candidate.rva:x}"
-        log(f"[Claude adapt] 验证候选 {rva_hex} ({candidate.tier}/{candidate.method})…")
-        try:
-            prefix_hex = read_rva(binary, pe, candidate.rva, 16).hex()
-        except ValueError as error:
-            attempts.append({"rva": rva_hex, "tier": candidate.tier, "method": candidate.method,
-                             "error": f"read_rva failed: {error}"})
-            continue
-
-        adapt_meta = extract_adapt_metadata(binary, candidate.rva)
+    def _verify_and_stamp(
+        hooks_map: dict[str, dict[str, str]],
+        primary_rva_hex: str,
+        tier: str,
+        method: str,
+        detail: dict,
+        adapt_meta: dict,
+    ) -> AdaptResult | None:
         candidate_pin_raw = {
             "schema": svc.PIN_SCHEMA,
             "claude_code_version": version,
             "binary": {"name": "claude.exe", "sha256": binary_sha},
-            "hooks": {"request": {"rva": rva_hex, "prefix_hex": prefix_hex}},
+            "hooks": hooks_map,
             "adapt": adapt_meta,
         }
         with tempfile.TemporaryDirectory(prefix="ttrace-cc-adapt-") as temp:
@@ -1130,9 +1277,9 @@ def adapt_claude_binary(
             try:
                 dll = svc.ensure_dll(loaded, binary, root=root)
             except Exception as error:
-                attempts.append({"rva": rva_hex, "tier": candidate.tier, "method": candidate.method,
+                attempts.append({"rva": primary_rva_hex, "tier": tier, "method": method,
                                  "error": f"ensure_dll failed: {type(error).__name__}: {error}"})
-                continue
+                return None
 
             results: list[dict] = []
             all_passed = True
@@ -1154,13 +1301,12 @@ def adapt_claude_binary(
             if not all_passed:
                 failed_case = results[-1]
                 attempts.append({
-                    "rva": rva_hex, "tier": candidate.tier, "method": candidate.method,
+                    "rva": primary_rva_hex, "tier": tier, "method": method,
                     "failed_case": failed_case["name"], "error_tail": failed_case["error_tail"],
                     "evidence": str(evidence_path),
                 })
-                continue
+                return None
 
-            # Every isolated zero-egress verification case passed: stamp & publish local pin.
             sources = svc.auto_adapt_source_hashes(root)
             evidence_sha = file_sha256(evidence_path)
             dll_sha = file_sha256(dll)
@@ -1170,9 +1316,9 @@ def adapt_claude_binary(
                     "schema": AUTO_ADAPT_SCHEMA,
                     "suite_version": AUTO_ADAPT_SUITE_VERSION,
                     "adapted_at": datetime.now().isoformat(timespec="seconds"),
-                    "tier": candidate.tier,
-                    "method": candidate.method,
-                    "detail": candidate.detail,
+                    "tier": tier,
+                    "method": method,
+                    "detail": detail,
                     "passed": len(results),
                     "failed": 0,
                     "cases": [row["name"] for row in results],
@@ -1188,20 +1334,81 @@ def adapt_claude_binary(
             pin_path = local_pin_dir / f"{version}-{binary_sha[:12]}.json"
             _atomic_write_json(pin_path, stamped)
             final_pin = svc.load_pin(pin_path)
-            log(f"[Claude adapt] 自动适配完成并生效：{version} -> {rva_hex} ({candidate.tier}/{candidate.method})")
+            log(f"[Claude adapt] 自动适配完成并生效：{version} -> {primary_rva_hex} ({tier}/{method})")
             return AdaptResult(
                 success=True,
                 binary_sha256=binary_sha,
                 version=version,
-                tier=candidate.tier,
-                method=candidate.method,
-                rva=rva_hex,
+                tier=tier,
+                method=method,
+                rva=primary_rva_hex,
                 pin=final_pin,
                 pin_path=pin_path,
                 dll_path=dll,
                 evidence_path=evidence_path,
                 attempts=tuple(attempts),
             )
+
+    # Primary path: pure-static BoringSSL SSL_write + tls_seal_record + WinSock dual-layer gate
+    bssl_hooks = locate_boringssl_hooks(binary, log=log)
+    if bssl_hooks is not None:
+        ssl_rva_hex = bssl_hooks["ssl_write"]["rva"]
+        log(f"[Claude adapt] 验证 BoringSSL + WinSock 双层候选 ssl_write={ssl_rva_hex}…")
+        bssl_meta = {
+            "text_sha256": text_section_sha256(binary, pe),
+            "bun_commit": bun_commit(binary, pe),
+            "bun_tag": bun_release_tag(binary, bun_commit(binary, pe)),
+            "architecture": "boringssl_winsock_dual_layer",
+        }
+        verified = _verify_and_stamp(
+            bssl_hooks, ssl_rva_hex, "tier1_boringssl", "boringssl_dual_layer_static",
+            {"hooks": {k: v["rva"] for k, v in bssl_hooks.items()}}, bssl_meta,
+        )
+        if verified is not None:
+            return verified
+
+    # Fallback path: legacy 4-tier NewSocketHandler::write relocation
+    extra_caches = list(extra_cache_dirs)
+    env_cache = os.environ.get("TTRACE_ADAPT_CACHE")
+    if env_cache:
+        extra_caches.append(Path(env_cache))
+    if (root / "runs" / "adapt" / "cache").is_dir():
+        extra_caches.append(root / "runs" / "adapt" / "cache")
+
+    candidates = locate_request_candidates(
+        binary,
+        baselines,
+        cache_dir=cache_dir,
+        extra_cache_dirs=extra_caches,
+        allow_profile_download=allow_profile_download,
+        allow_dynamic_tier3=allow_dynamic_tier3,
+        log=log,
+    )
+    if not candidates:
+        return AdaptResult(
+            success=False,
+            binary_sha256=binary_sha,
+            version=version,
+            error="BoringSSL 双层定位及旧版四级定位均未找到有效写侧 Hook 候选 RVA",
+            attempts=tuple(attempts),
+        )
+
+    for candidate in candidates:
+        rva_hex = f"0x{candidate.rva:x}"
+        log(f"[Claude adapt] 验证旧版候选 {rva_hex} ({candidate.tier}/{candidate.method})…")
+        try:
+            prefix_hex = read_rva(binary, pe, candidate.rva, 16).hex()
+        except ValueError as error:
+            attempts.append({"rva": rva_hex, "tier": candidate.tier, "method": candidate.method,
+                             "error": f"read_rva failed: {error}"})
+            continue
+        adapt_meta = extract_adapt_metadata(binary, candidate.rva)
+        verified = _verify_and_stamp(
+            {"request": {"rva": rva_hex, "prefix_hex": prefix_hex}},
+            rva_hex, candidate.tier, candidate.method, candidate.detail, adapt_meta,
+        )
+        if verified is not None:
+            return verified
 
     last_err = attempts[-1] if attempts else {}
     return AdaptResult(

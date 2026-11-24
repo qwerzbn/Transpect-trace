@@ -14,6 +14,8 @@
  * validated. CreateProcessW is also gated before tool processes launch.
  * This is intentionally not a general Claude version or provider implementation. */
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
 #include <stdint.h>
@@ -24,11 +26,18 @@
 #include "third_party/jsmn/jsmn.h"
 #include "third_party/miniz/miniz.h"
 
+#if defined(SSL_WRITE_RVA) && defined(SSL_WRITE_PREFIX_BYTES) && \
+    defined(ERR_PUT_ERROR_RVA) && defined(ERR_PUT_ERROR_PREFIX_BYTES) && \
+    defined(TLS_SEAL_RECORD_RVA) && defined(TLS_SEAL_RECORD_PREFIX_BYTES)
+#define TTRACE_BORINGSSL_DUAL_LAYER 1
+#else
+#define TTRACE_BORINGSSL_DUAL_LAYER 0
 #ifndef REQUEST_RVA
-#error "A validated Claude request RVA is required"
+#error "A validated Claude request RVA or BoringSSL dual-layer RVAs are required"
 #endif
 #ifndef REQUEST_PREFIX_BYTES
 #error "Validated Claude request entry bytes are required"
+#endif
 #endif
 #ifndef TTRACE_EXPECTED_HASH
 #error "The exact Claude executable SHA-256 is required"
@@ -426,8 +435,9 @@ static int controller_active(void) {
 
 #define REDACTED_LIMIT (18u * 1024u * 1024u)
 
-static int policy(const char *kind, const unsigned char *body, size_t body_length,
-                  ULONGLONG deadline, char **redacted_out, size_t *redacted_len_out) {
+static int policy_ex(const char *kind, const char *protocol,
+                     const unsigned char *body, size_t body_length,
+                     ULONGLONG deadline, char **redacted_out, size_t *redacted_len_out) {
     if (redacted_out) *redacted_out = NULL;
     if (redacted_len_out) *redacted_len_out = 0;
     if (!controller_active() || body_length > BODY_LIMIT) return 0;
@@ -441,6 +451,8 @@ static int policy(const char *kind, const unsigned char *body, size_t body_lengt
     LARGE_INTEGER tick, frequency;
     QueryPerformanceCounter(&tick);
     QueryPerformanceFrequency(&frequency);
+    const char *proto = protocol ? protocol
+        : (!strcmp(kind, "tool.exec") ? "process" : body ? "http" : "control");
     int prefix = snprintf(frame, 2048,
         "{\"schema\":\"transpect.guard.request/1.0\",\"request_id\":\"%s\","
         "\"guard_session_id\":\"%s\",\"pid\":%lu,\"tid\":%lu,"
@@ -448,8 +460,7 @@ static int policy(const char *kind, const unsigned char *body, size_t body_lengt
         "\"completeness\":\"complete\",\"captured_qpc\":%lld,"
         "\"qpc_frequency\":%lld,\"payload_utf8\":",
         request_id, session_id, GetCurrentProcessId(), GetCurrentThreadId(),
-        kind, !strcmp(kind, "tool.exec") ? "process" : body ? "http" : "control",
-        tick.QuadPart, frequency.QuadPart);
+        kind, proto, tick.QuadPart, frequency.QuadPart);
     if (prefix <= 0 || prefix >= 2048) {
         HeapFree(GetProcessHeap(), 0, frame); return 0;
     }
@@ -526,6 +537,11 @@ static int policy(const char *kind, const unsigned char *body, size_t body_lengt
     SecureZeroMemory(frame, capacity);
     HeapFree(GetProcessHeap(), 0, frame);
     return allowed;
+}
+
+static int policy(const char *kind, const unsigned char *body, size_t body_length,
+                  ULONGLONG deadline, char **redacted_out, size_t *redacted_len_out) {
+    return policy_ex(kind, NULL, body, body_length, deadline, redacted_out, redacted_len_out);
 }
 
 static int header_key(const unsigned char *line, size_t length, const char *key) {
@@ -1223,6 +1239,1391 @@ static uintptr_t request_gate(void *context, const unsigned char *data,
     return buffered_decide(context, cursor, length);
 }
 
+#if TTRACE_BORINGSSL_DUAL_LAYER
+
+/* ==========================================================================
+ * Dual-Layer BoringSSL (SSL_write + tls_seal_record + SSL_free) + WinSock
+ * (send / WSASend / sendto / WSASendTo / closesocket) Full-Egress Gate
+ * ========================================================================== */
+
+typedef int (*SslWriteFn)(void *ssl, const void *buf, int num);
+typedef void (*ErrPutErrorFn)(int lib, int func, int reason, const char *file, int line);
+typedef uint8_t (*TlsSealRecordFn)(void *ssl, unsigned char *out, size_t *out_len,
+                                   size_t max_out, uint8_t type,
+                                   const unsigned char *in, size_t in_len);
+typedef void (*SslFreeFn)(void *ssl);
+
+typedef int (WSAAPI *SendFn)(SOCKET s, const char *buf, int len, int flags);
+typedef int (WSAAPI *WsaSendFn)(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
+                                LPDWORD lpNumberOfBytesSent, DWORD dwFlags,
+                                LPWSAOVERLAPPED lpOverlapped,
+                                LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine);
+typedef int (WSAAPI *SendToFn)(SOCKET s, const char *buf, int len, int flags,
+                               const struct sockaddr *to, int tolen);
+typedef int (WSAAPI *WsaSendToFn)(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
+                                  LPDWORD lpNumberOfBytesSent, DWORD dwFlags,
+                                  const struct sockaddr *lpTo, int iTolen,
+                                  LPWSAOVERLAPPED lpOverlapped,
+                                  LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine);
+typedef int (WSAAPI *CloseSocketFn)(SOCKET s);
+typedef int (WSAAPI *ShutdownFn)(SOCKET s, int how);
+typedef void (WSAAPI *WsaSetLastErrorFn)(int iError);
+typedef int (WSAAPI *WsaGetLastErrorFn)(void);
+
+static SslWriteFn original_ssl_write;
+static ErrPutErrorFn boringssl_err_put_error;
+static TlsSealRecordFn original_tls_seal_record;
+static SslFreeFn original_ssl_free;
+
+static SendFn original_send;
+static WsaSendFn original_wsasend;
+static SendToFn original_sendto;
+static WsaSendToFn original_wsasendto;
+static CloseSocketFn original_closesocket;
+static ShutdownFn ws2_shutdown;
+static WsaSetLastErrorFn ws2_set_last_error;
+static WsaGetLastErrorFn ws2_get_last_error;
+
+/* ---- Cryptographic bridge: tls_seal_record -> ws2_32!send / WSASend ---- */
+
+#define SEAL_SLOTS 4096u
+#define SEAL_FIFO_CAP 2048u
+
+typedef struct {
+    uint64_t hash;
+    uint32_t len;
+    uint32_t count;
+} SealEntry;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t len;
+} SealKey;
+
+static SRWLOCK seal_lock = SRWLOCK_INIT;
+static SealEntry seal_table[SEAL_SLOTS];
+static SealKey seal_fifo[SEAL_FIFO_CAP];
+static uint32_t seal_fifo_head;
+static uint32_t seal_fifo_count;
+
+static uint64_t fnv1a_64(const unsigned char *data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+static void seal_dec_locked(uint64_t hash, uint32_t len) {
+    uint32_t mask = SEAL_SLOTS - 1u;
+    uint32_t idx = (uint32_t)(hash ^ ((uint64_t)len * 2654435761ULL)) & mask;
+    for (uint32_t step = 0; step < SEAL_SLOTS; ++step) {
+        SealEntry *e = &seal_table[(idx + step) & mask];
+        if (!e->hash) return;
+        if (e->hash == hash && e->len == len) {
+            if (e->count > 0) e->count--;
+            return;
+        }
+    }
+}
+
+static void seal_inc_locked(uint64_t hash, uint32_t len) {
+    uint32_t mask = SEAL_SLOTS - 1u;
+    uint32_t idx = (uint32_t)(hash ^ ((uint64_t)len * 2654435761ULL)) & mask;
+    SealEntry *reuse = NULL;
+    for (uint32_t step = 0; step < SEAL_SLOTS; ++step) {
+        SealEntry *e = &seal_table[(idx + step) & mask];
+        if (!e->hash) {
+            SealEntry *dst = reuse ? reuse : e;
+            dst->hash = hash;
+            dst->len = len;
+            dst->count = 1;
+            return;
+        }
+        if (e->hash == hash && e->len == len) {
+            e->count++;
+            return;
+        }
+        if (e->count == 0 && !reuse) reuse = e;
+    }
+    if (reuse) {
+        reuse->hash = hash;
+        reuse->len = len;
+        reuse->count = 1;
+    }
+}
+
+static uint32_t seal_lookup_locked(uint64_t hash, uint32_t len) {
+    uint32_t mask = SEAL_SLOTS - 1u;
+    uint32_t idx = (uint32_t)(hash ^ ((uint64_t)len * 2654435761ULL)) & mask;
+    for (uint32_t step = 0; step < SEAL_SLOTS; ++step) {
+        SealEntry *e = &seal_table[(idx + step) & mask];
+        if (!e->hash) return 0;
+        if (e->hash == hash && e->len == len) return e->count;
+    }
+    return 0;
+}
+
+static void seal_register(const unsigned char *rec, size_t len) {
+    if (!rec || len < 5 || len > 65541u) return;
+    uint64_t h = fnv1a_64(rec, len);
+    uint32_t rlen = (uint32_t)len;
+    AcquireSRWLockExclusive(&seal_lock);
+    if (seal_fifo_count == SEAL_FIFO_CAP) {
+        SealKey old = seal_fifo[seal_fifo_head];
+        seal_dec_locked(old.hash, old.len);
+        seal_fifo[seal_fifo_head].hash = h;
+        seal_fifo[seal_fifo_head].len = rlen;
+        seal_fifo_head = (seal_fifo_head + 1u) & (SEAL_FIFO_CAP - 1u);
+    } else {
+        uint32_t pos = (seal_fifo_head + seal_fifo_count) & (SEAL_FIFO_CAP - 1u);
+        seal_fifo[pos].hash = h;
+        seal_fifo[pos].len = rlen;
+        seal_fifo_count++;
+    }
+    seal_inc_locked(h, rlen);
+    ReleaseSRWLockExclusive(&seal_lock);
+}
+
+static int seal_verify_and_consume(const SealKey *keys, size_t n) {
+    if (!n) return 1;
+    AcquireSRWLockExclusive(&seal_lock);
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t needed = 1;
+        for (size_t j = 0; j < i; ++j) {
+            if (keys[j].hash == keys[i].hash && keys[j].len == keys[i].len)
+                needed++;
+        }
+        if (seal_lookup_locked(keys[i].hash, keys[i].len) < needed) {
+            ReleaseSRWLockExclusive(&seal_lock);
+            return 0;
+        }
+    }
+    for (size_t i = 0; i < n; ++i)
+        seal_dec_locked(keys[i].hash, keys[i].len);
+    ReleaseSRWLockExclusive(&seal_lock);
+    return 1;
+}
+
+static uint8_t tls_seal_record_gate(void *ssl, unsigned char *out, size_t *out_len,
+                                    size_t max_out, uint8_t type,
+                                    const unsigned char *in, size_t in_len) {
+    uint8_t ok = original_tls_seal_record(ssl, out, out_len, max_out, type, in, in_len);
+    if ((ok & 1u) && out && out_len && *out_len >= 5 && *out_len <= max_out) {
+        seal_register(out, *out_len);
+    }
+    return ok;
+}
+
+/* ---- Per-SOCKET TLS tracking table ---- */
+
+#define SOCK_SLOTS 512u
+
+typedef struct {
+    SOCKET sock;
+    int in_use;
+    int is_tls;
+    size_t tls_verified_rem;
+    ULONGLONG last_tick;
+} SockMeta;
+
+static SRWLOCK sock_lock = SRWLOCK_INIT;
+static SockMeta sock_table[SOCK_SLOTS];
+
+static SockMeta *sock_find_locked(SOCKET s, int create) {
+    SockMeta *empty = NULL;
+    SockMeta *oldest = NULL;
+    for (size_t i = 0; i < SOCK_SLOTS; ++i) {
+        SockMeta *m = &sock_table[i];
+        if (m->in_use && m->sock == s) {
+            m->last_tick = GetTickCount64();
+            return m;
+        }
+        if (!m->in_use && !empty) empty = m;
+        if (m->in_use && (!oldest || m->last_tick < oldest->last_tick)) oldest = m;
+    }
+    if (!create) return NULL;
+    SockMeta *dst = empty ? empty : oldest;
+    memset(dst, 0, sizeof(*dst));
+    dst->sock = s;
+    dst->in_use = 1;
+    dst->last_tick = GetTickCount64();
+    return dst;
+}
+
+static void sock_remove(SOCKET s) {
+    AcquireSRWLockExclusive(&sock_lock);
+    SockMeta *m = sock_find_locked(s, 0);
+    if (m) memset(m, 0, sizeof(*m));
+    ReleaseSRWLockExclusive(&sock_lock);
+}
+
+static int ws2_try_consume_tls(SOCKET s, const unsigned char *buf, size_t len,
+                               size_t *out_skip, int *out_was_tls) {
+    *out_skip = 0;
+    *out_was_tls = 0;
+    if (!len) return 1;
+    size_t rem = 0;
+    AcquireSRWLockShared(&sock_lock);
+    SockMeta *m = sock_find_locked(s, 0);
+    if (m) {
+        rem = m->tls_verified_rem;
+        *out_was_tls = m->is_tls;
+    }
+    ReleaseSRWLockShared(&sock_lock);
+
+    size_t skip = len < rem ? len : rem;
+    *out_skip = skip;
+    if (skip == len) return 1;
+
+    /* Parse all complete TLS records in buf[skip..len) and verify against tls_seal_record */
+    SealKey stack_keys[64];
+    SealKey *keys = stack_keys;
+    size_t key_cap = 64;
+    size_t nkeys = 0;
+    size_t off = skip;
+    int parse_ok = 1;
+    while (off < len) {
+        if (off + 5 > len) { parse_ok = 0; break; }
+        unsigned char rtype = buf[off];
+        unsigned char maj = buf[off + 1];
+        if (rtype < 0x14 || rtype > 0x17 || maj != 0x03) { parse_ok = 0; break; }
+        size_t rlen = ((size_t)buf[off + 3] << 8) | (size_t)buf[off + 4];
+        size_t total = 5 + rlen;
+        if (off + total > len) { parse_ok = 0; break; }
+        if (nkeys == key_cap) {
+            size_t new_cap = key_cap * 2;
+            SealKey *grown = HeapAlloc(GetProcessHeap(), 0, new_cap * sizeof(SealKey));
+            if (!grown) { parse_ok = 0; break; }
+            memcpy(grown, keys, nkeys * sizeof(SealKey));
+            if (keys != stack_keys) HeapFree(GetProcessHeap(), 0, keys);
+            keys = grown;
+            key_cap = new_cap;
+        }
+        keys[nkeys].hash = fnv1a_64(buf + off, total);
+        keys[nkeys].len = (uint32_t)total;
+        nkeys++;
+        off += total;
+    }
+    int matched = parse_ok && (nkeys > 0) && seal_verify_and_consume(keys, nkeys);
+    if (keys != stack_keys) HeapFree(GetProcessHeap(), 0, keys);
+    return matched;
+}
+
+static void ws2_update_tls_after_send(SOCKET s, size_t skip, size_t len, size_t actually_sent) {
+    AcquireSRWLockExclusive(&sock_lock);
+    SockMeta *m = sock_find_locked(s, 1);
+    if (m) {
+        m->is_tls = 1;
+        size_t prev_unconsumed = m->tls_verified_rem > skip ? (m->tls_verified_rem - skip) : 0;
+        size_t total_avail = prev_unconsumed + len;
+        m->tls_verified_rem = actually_sent < total_avail ? (total_avail - actually_sent) : 0;
+    }
+    ReleaseSRWLockExclusive(&sock_lock);
+}
+
+/* ---- Unified per-connection stream table (keyed by SSL* or SOCKET) ---- */
+
+#define CONN_SLOTS 256u
+enum { CONN_KIND_SSL = 1, CONN_KIND_SOCK = 2 };
+enum { CONN_IDLE = 0, CONN_HTTP_HDR = 1, CONN_HTTP_BODY = 2, CONN_HTTP_CHUNKED = 3,
+       CONN_WEBSOCKET = 4, CONN_DENYING = 5 };
+
+typedef struct {
+    SRWLOCK lock;
+    volatile LONG refcount;
+    int in_use;
+    int kind;
+    uintptr_t handle;
+    int state;
+    int is_model;
+    int is_gzip;
+    int unknown_encoding;
+    int is_chunked;
+    int is_ws_upgrade;
+    int deny_return_mode;
+    unsigned char *wire;
+    size_t wire_len;
+    size_t wire_cap;
+    size_t body_start;
+    size_t content_length;
+    size_t target_off;
+    size_t target_len;
+    size_t host_off;
+    size_t host_len;
+    ULONGLONG last_tick;
+} ConnSlot;
+
+static SRWLOCK conn_table_lock = SRWLOCK_INIT;
+static ConnSlot conn_table[CONN_SLOTS];
+
+static void conn_reset_buffer(ConnSlot *c) {
+    if (c->wire) {
+        SecureZeroMemory(c->wire, c->wire_cap);
+        HeapFree(GetProcessHeap(), 0, c->wire);
+        c->wire = NULL;
+    }
+    c->wire_len = 0;
+    c->wire_cap = 0;
+    c->body_start = 0;
+    c->content_length = 0;
+    c->is_model = 0;
+    c->is_gzip = 0;
+    c->unknown_encoding = 0;
+    c->is_chunked = 0;
+    c->is_ws_upgrade = 0;
+    c->target_off = c->target_len = 0;
+    c->host_off = c->host_len = 0;
+}
+
+static ConnSlot *conn_acquire(int kind, uintptr_t handle, int create) {
+    AcquireSRWLockExclusive(&conn_table_lock);
+    ConnSlot *empty = NULL;
+    ConnSlot *oldest = NULL;
+    for (size_t i = 0; i < CONN_SLOTS; ++i) {
+        ConnSlot *c = &conn_table[i];
+        if (c->in_use && c->kind == kind && c->handle == handle) {
+            c->last_tick = GetTickCount64();
+            InterlockedIncrement(&c->refcount);
+            ReleaseSRWLockExclusive(&conn_table_lock);
+            AcquireSRWLockExclusive(&c->lock);
+            return c;
+        }
+        if (!c->in_use && c->refcount == 0 && !empty) empty = c;
+        if (c->in_use && c->refcount == 0 && (!oldest || c->last_tick < oldest->last_tick))
+            oldest = c;
+    }
+    if (!create) {
+        ReleaseSRWLockExclusive(&conn_table_lock);
+        return NULL;
+    }
+    ConnSlot *dst = empty ? empty : oldest;
+    if (!dst) {
+        ReleaseSRWLockExclusive(&conn_table_lock);
+        return NULL;
+    }
+    dst->in_use = 1;
+    dst->kind = kind;
+    dst->handle = handle;
+    dst->last_tick = GetTickCount64();
+    InterlockedIncrement(&dst->refcount);
+    ReleaseSRWLockExclusive(&conn_table_lock);
+    AcquireSRWLockExclusive(&dst->lock);
+    conn_reset_buffer(dst);
+    dst->state = CONN_IDLE;
+    dst->deny_return_mode = DENY_RETURNFAIL;
+    return dst;
+}
+
+static void conn_release(ConnSlot *c) {
+    if (!c) return;
+    ReleaseSRWLockExclusive(&c->lock);
+    InterlockedDecrement(&c->refcount);
+}
+
+static void conn_destroy(int kind, uintptr_t handle) {
+    AcquireSRWLockExclusive(&conn_table_lock);
+    ConnSlot *found = NULL;
+    for (size_t i = 0; i < CONN_SLOTS; ++i) {
+        if (conn_table[i].in_use && conn_table[i].kind == kind && conn_table[i].handle == handle) {
+            found = &conn_table[i];
+            found->in_use = 0;
+            InterlockedIncrement(&found->refcount);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&conn_table_lock);
+    if (found) {
+        AcquireSRWLockExclusive(&found->lock);
+        conn_reset_buffer(found);
+        found->state = CONN_IDLE;
+        found->handle = 0;
+        found->kind = 0;
+        ReleaseSRWLockExclusive(&found->lock);
+        InterlockedDecrement(&found->refcount);
+    }
+}
+
+static int conn_append(ConnSlot *c, const unsigned char *data, size_t len) {
+    if (!len) return 1;
+    if (c->wire_len + len > BODY_LIMIT + HEADER_LIMIT) return 0;
+    if (c->wire_len + len > c->wire_cap) {
+        size_t need = c->wire_len + len + 4096u;
+        size_t doubled = c->wire_cap ? c->wire_cap * 2u : 16384u;
+        size_t new_cap = doubled > need ? doubled : need;
+        if (new_cap > BODY_LIMIT + HEADER_LIMIT + 4096u)
+            new_cap = BODY_LIMIT + HEADER_LIMIT + 4096u;
+        if (new_cap < c->wire_len + len) return 0;
+        unsigned char *grown = HeapAlloc(GetProcessHeap(), 0, new_cap);
+        if (!grown) return 0;
+        if (c->wire && c->wire_len) memcpy(grown, c->wire, c->wire_len);
+        if (c->wire) {
+            SecureZeroMemory(c->wire, c->wire_cap);
+            HeapFree(GetProcessHeap(), 0, c->wire);
+        }
+        c->wire = grown;
+        c->wire_cap = new_cap;
+    }
+    memcpy(c->wire + c->wire_len, data, len);
+    c->wire_len += len;
+    return 1;
+}
+
+/* ---- UTF-8 sanitization & HTTP/1.1 / Chunked / WebSocket / DNS parsers ---- */
+
+static int sanitize_utf8_for_dlp(const unsigned char *src, size_t len,
+                                 unsigned char **out, size_t *out_len,
+                                 size_t *non_printable_count) {
+    unsigned char *dst = HeapAlloc(GetProcessHeap(), 0, len + 1);
+    if (!dst) return 0;
+    size_t i = 0, w = 0, bad = 0;
+    while (i < len) {
+        unsigned char b = src[i];
+        if (b == '\t' || b == '\r' || b == '\n' || (b >= 0x20 && b < 0x7f)) {
+            dst[w++] = b;
+            i++;
+        } else if (b >= 0xc2 && b <= 0xdf && i + 1 < len && (src[i + 1] & 0xc0) == 0x80) {
+            dst[w++] = src[i++]; dst[w++] = src[i++];
+        } else if (b >= 0xe0 && b <= 0xef && i + 2 < len &&
+                   (src[i + 1] & 0xc0) == 0x80 && (src[i + 2] & 0xc0) == 0x80) {
+            dst[w++] = src[i++]; dst[w++] = src[i++]; dst[w++] = src[i++];
+        } else if (b >= 0xf0 && b <= 0xf4 && i + 3 < len &&
+                   (src[i + 1] & 0xc0) == 0x80 && (src[i + 2] & 0xc0) == 0x80 &&
+                   (src[i + 3] & 0xc0) == 0x80) {
+            dst[w++] = src[i++]; dst[w++] = src[i++]; dst[w++] = src[i++]; dst[w++] = src[i++];
+        } else {
+            dst[w++] = ' ';
+            bad++;
+            i++;
+        }
+    }
+    dst[w] = 0;
+    *out = dst;
+    *out_len = w;
+    if (non_printable_count) *non_printable_count = bad;
+    return 1;
+}
+
+static int find_header_end(const unsigned char *buf, size_t len, size_t *out_end) {
+    if (len < 4) return 0;
+    size_t limit = len < HEADER_LIMIT ? len : HEADER_LIMIT;
+    for (size_t i = 0; i + 3 < limit; ++i) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            *out_end = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int ascii_icontains(const unsigned char *hay, size_t hlen, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (!nlen || nlen > hlen) return 0;
+    for (size_t i = 0; i + nlen <= hlen; ++i) {
+        size_t k = 0;
+        for (; k < nlen; ++k) {
+            unsigned char a = hay[i + k], b = (unsigned char)needle[k];
+            if (a >= 'A' && a <= 'Z') a += 32;
+            if (b >= 'A' && b <= 'Z') b += 32;
+            if (a != b) break;
+        }
+        if (k == nlen) return 1;
+    }
+    return 0;
+}
+
+static int parse_http1_general(ConnSlot *c, size_t hdr_end) {
+    const unsigned char *buf = c->wire;
+    size_t line_end = 0;
+    while (line_end + 1 < hdr_end && !(buf[line_end] == '\r' && buf[line_end + 1] == '\n'))
+        ++line_end;
+    if (line_end < 12) return 0;
+    /* Request line: METHOD SP TARGET SP HTTP/1.x */
+    size_t sp1 = 0;
+    while (sp1 < line_end && buf[sp1] != ' ') ++sp1;
+    if (sp1 == 0 || sp1 + 1 >= line_end) return 0;
+    size_t sp2 = sp1 + 1;
+    while (sp2 < line_end && buf[sp2] != ' ') ++sp2;
+    if (sp2 <= sp1 + 1 || sp2 + 9 != line_end || memcmp(buf + sp2, " HTTP/1.", 8)) return 0;
+
+    c->target_off = 0;
+    c->target_len = sp2; /* "METHOD TARGET" */
+    c->body_start = hdr_end + 4;
+    c->content_length = 0;
+    c->is_gzip = 0;
+    c->unknown_encoding = 0;
+    c->is_chunked = 0;
+    c->is_ws_upgrade = 0;
+    c->host_off = c->host_len = 0;
+    c->is_model = model_request_line(buf, c->wire_len);
+
+    size_t p = line_end + 2;
+    int seen_cl = 0;
+    while (p < hdr_end) {
+        size_t start = p;
+        while (p + 1 < hdr_end && !(buf[p] == '\r' && buf[p + 1] == '\n')) ++p;
+        size_t size = (p + 1 < hdr_end) ? (p - start) : (hdr_end - start);
+        const unsigned char *line = buf + start;
+        if (header_key(line, size, "content-length")) {
+            if (seen_cl++) return 0;
+            size_t q = strlen("content-length") + 1;
+            while (q < size && (line[q] == ' ' || line[q] == '\t')) ++q;
+            size_t number = 0, digits = 0;
+            while (q < size && line[q] >= '0' && line[q] <= '9') {
+                number = number * 10 + (line[q] - '0');
+                if (number > BODY_LIMIT) return 0;
+                ++q; ++digits;
+            }
+            while (q < size && (line[q] == ' ' || line[q] == '\t')) ++q;
+            if (!digits || q != size) return 0;
+            c->content_length = number;
+        } else if (header_key(line, size, "content-encoding")) {
+            size_t q = strlen("content-encoding") + 1;
+            if (header_value(line + q, size - q, "gzip")) c->is_gzip = 1;
+            else if (!header_value(line + q, size - q, "identity")) c->unknown_encoding = 1;
+        } else if (header_key(line, size, "transfer-encoding")) {
+            size_t q = strlen("transfer-encoding") + 1;
+            if (ascii_icontains(line + q, size - q, "chunked")) c->is_chunked = 1;
+            else return 0;
+        } else if (header_key(line, size, "upgrade")) {
+            size_t q = strlen("upgrade") + 1;
+            if (ascii_icontains(line + q, size - q, "websocket")) c->is_ws_upgrade = 1;
+        } else if (header_key(line, size, "host")) {
+            size_t q = strlen("host") + 1;
+            while (q < size && (line[q] == ' ' || line[q] == '\t')) ++q;
+            c->host_off = start + q;
+            c->host_len = size - q;
+        }
+        p = (p + 1 < hdr_end) ? (p + 2) : hdr_end;
+    }
+    return 1;
+}
+
+/* Returns: 1 = complete and decoded into *out and *out_len, 0 = need more bytes, -1 = malformed */
+static int dechunk_http_body(const unsigned char *src, size_t len,
+                             unsigned char **out, size_t *out_len) {
+    size_t p = 0, total = 0;
+    /* Pass 1: validate framing & measure decoded size */
+    while (1) {
+        size_t line_start = p;
+        while (p + 1 < len && !(src[p] == '\r' && src[p + 1] == '\n')) ++p;
+        if (p + 1 >= len) return 0;
+        size_t hex_end = line_start;
+        size_t chunk_sz = 0, digits = 0;
+        while (hex_end < p && src[hex_end] != ';') {
+            unsigned char ch = src[hex_end++];
+            unsigned int v;
+            if (ch >= '0' && ch <= '9') v = ch - '0';
+            else if (ch >= 'a' && ch <= 'f') v = ch - 'a' + 10;
+            else if (ch >= 'A' && ch <= 'F') v = ch - 'A' + 10;
+            else if (ch == ' ' || ch == '\t') continue;
+            else return -1;
+            if (chunk_sz > (BODY_LIMIT >> 4)) return -1;
+            chunk_sz = (chunk_sz << 4) | v;
+            digits++;
+        }
+        if (!digits) return -1;
+        p += 2;
+        if (chunk_sz == 0) {
+            /* Consume optional trailers up to \r\n */
+            if (p + 2 <= len && src[p] == '\r' && src[p + 1] == '\n') break;
+            int found_end = 0;
+            for (size_t k = p; k + 3 < len; ++k) {
+                if (src[k] == '\r' && src[k + 1] == '\n' &&
+                    src[k + 2] == '\r' && src[k + 3] == '\n') {
+                    found_end = 1;
+                    break;
+                }
+            }
+            if (!found_end) return 0;
+            break;
+        }
+        if (total + chunk_sz > BODY_LIMIT) return -1;
+        if (p + chunk_sz + 2 > len) return 0;
+        if (src[p + chunk_sz] != '\r' || src[p + chunk_sz + 1] != '\n') return -1;
+        total += chunk_sz;
+        p += chunk_sz + 2;
+    }
+    unsigned char *buf = HeapAlloc(GetProcessHeap(), 0, total + 1);
+    if (!buf) return -1;
+    p = 0;
+    size_t w = 0;
+    while (1) {
+        size_t line_start = p;
+        while (!(src[p] == '\r' && src[p + 1] == '\n')) ++p;
+        size_t hex_end = line_start, chunk_sz = 0;
+        while (hex_end < p && src[hex_end] != ';') {
+            unsigned char ch = src[hex_end++];
+            if (ch >= '0' && ch <= '9') chunk_sz = (chunk_sz << 4) | (ch - '0');
+            else if (ch >= 'a' && ch <= 'f') chunk_sz = (chunk_sz << 4) | (ch - 'a' + 10);
+            else if (ch >= 'A' && ch <= 'F') chunk_sz = (chunk_sz << 4) | (ch - 'A' + 10);
+        }
+        p += 2;
+        if (chunk_sz == 0) break;
+        memcpy(buf + w, src + p, chunk_sz);
+        w += chunk_sz;
+        p += chunk_sz + 2;
+    }
+    buf[w] = 0;
+    *out = buf;
+    *out_len = w;
+    return 1;
+}
+
+typedef int (*EmitFn)(void *emit_ctx, const unsigned char *buf, size_t len);
+typedef int (*DenyFn)(void *emit_ctx, int mode, size_t chunk_len, size_t policy_len);
+
+static int conn_decide_http(ConnSlot *c, size_t chunk_len, void *emit_ctx,
+                            EmitFn emit_fn, DenyFn deny_fn) {
+    ULONGLONG deadline = GetTickCount64() + DECISION_MS;
+    if (c->is_model) {
+        /* Strict model route: identical checks & redaction semantics to legacy gate */
+        size_t offset = 0, body_length = 0;
+        int gzip_enc = 0;
+        if (!parse_headers(c->wire, c->wire_len, &offset, &body_length, &gzip_enc) ||
+            c->wire_len != offset + body_length) {
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), chunk_len, body_length);
+        }
+        unsigned char *decoded = NULL;
+        size_t decoded_len = 0;
+        if (gzip_enc && !gzip_decompress(c->wire + offset, body_length, &decoded, &decoded_len)) {
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), chunk_len, body_length);
+        }
+        const unsigned char *policy_body = decoded ? decoded : c->wire + offset;
+        size_t policy_len = decoded ? decoded_len : body_length;
+        char *redacted = NULL;
+        size_t redacted_len = 0;
+        int allowed = policy_ex("model.request", "http", policy_body, policy_len,
+                                deadline, &redacted, &redacted_len);
+        if (decoded) {
+            SecureZeroMemory(decoded, decoded_len);
+            HeapFree(GetProcessHeap(), 0, decoded);
+        }
+        if (allowed || lease_state() == LEASE_STOPPED) {
+            unsigned char *send_buf = c->wire;
+            size_t send_len = c->wire_len;
+            unsigned char *rebuilt = NULL;
+            if (allowed && redacted && redacted_len) {
+                record_diag_sizes("redact_lens", policy_len, redacted_len, gzip_enc);
+                if (!gzip_enc && redacted_len == policy_len) {
+                    memcpy(c->wire + offset, redacted, redacted_len);
+                    record_diag_sizes("redact_inplace", c->wire_len, c->wire_len, offset);
+                } else {
+                    if (redacted_len != policy_len ||
+                        !rebuild_redacted_wire(c->wire, c->wire_len, offset, gzip_enc,
+                                               (const unsigned char *)redacted,
+                                               redacted_len, &rebuilt, &send_len)) {
+                        SecureZeroMemory(redacted, redacted_len);
+                        HeapFree(GetProcessHeap(), 0, redacted);
+                        conn_reset_buffer(c);
+                        c->state = CONN_DENYING;
+                        return deny_fn(emit_ctx, deny_mode(), chunk_len, policy_len);
+                    }
+                    send_buf = rebuilt;
+                    record_diag_sizes("redact_sizes", c->wire_len, send_len, offset);
+                }
+            }
+            int emitted = emit_fn(emit_ctx, send_buf, send_len);
+            if (rebuilt) {
+                SecureZeroMemory(rebuilt, send_len);
+                HeapFree(GetProcessHeap(), 0, rebuilt);
+            }
+            if (redacted) {
+                SecureZeroMemory(redacted, redacted_len);
+                HeapFree(GetProcessHeap(), 0, redacted);
+            }
+            conn_reset_buffer(c);
+            c->state = CONN_IDLE;
+            return emitted ? (int)chunk_len : -1;
+        }
+        if (redacted) {
+            SecureZeroMemory(redacted, redacted_len);
+            HeapFree(GetProcessHeap(), 0, redacted);
+        }
+        conn_reset_buffer(c);
+        c->state = CONN_DENYING;
+        c->deny_return_mode = deny_mode();
+        return deny_fn(emit_ctx, c->deny_return_mode, chunk_len, policy_len);
+    }
+
+    /* Non-model HTTP/1.1 (GET / HEAD / DELETE / OPTIONS / PUT / PATCH / non-model POST):
+     * Inspect request line + Host + decoded body (explicitly excluding auth headers). */
+    if (c->unknown_encoding) {
+        conn_reset_buffer(c);
+        c->state = CONN_DENYING;
+        return deny_fn(emit_ctx, deny_mode(), chunk_len, c->wire_len);
+    }
+    const unsigned char *raw_body = c->wire + c->body_start;
+    size_t raw_body_len = c->wire_len > c->body_start ? (c->wire_len - c->body_start) : 0;
+    unsigned char *dechunked = NULL;
+    size_t dechunked_len = 0;
+    if (c->is_chunked && raw_body_len > 0) {
+        int dc = dechunk_http_body(raw_body, raw_body_len, &dechunked, &dechunked_len);
+        if (dc <= 0) {
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), chunk_len, raw_body_len);
+        }
+        raw_body = dechunked;
+        raw_body_len = dechunked_len;
+    }
+    unsigned char *inflated = NULL;
+    size_t inflated_len = 0;
+    if (c->is_gzip && raw_body_len > 0) {
+        if (!gzip_decompress(raw_body, raw_body_len, &inflated, &inflated_len)) {
+            if (dechunked) { SecureZeroMemory(dechunked, dechunked_len); HeapFree(GetProcessHeap(), 0, dechunked); }
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), chunk_len, raw_body_len);
+        }
+        raw_body = inflated;
+        raw_body_len = inflated_len;
+    }
+    unsigned char *clean_body = NULL;
+    size_t clean_body_len = 0;
+    if (raw_body_len > 0) {
+        if (!sanitize_utf8_for_dlp(raw_body, raw_body_len, &clean_body, &clean_body_len, NULL)) {
+            if (inflated) { SecureZeroMemory(inflated, inflated_len); HeapFree(GetProcessHeap(), 0, inflated); }
+            if (dechunked) { SecureZeroMemory(dechunked, dechunked_len); HeapFree(GetProcessHeap(), 0, dechunked); }
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), chunk_len, raw_body_len);
+        }
+    }
+    size_t insp_cap = c->target_len + c->host_len + clean_body_len + 32u;
+    unsigned char *insp = HeapAlloc(GetProcessHeap(), 0, insp_cap);
+    int allowed = 0;
+    if (insp) {
+        size_t n = 0;
+        memcpy(insp + n, c->wire + c->target_off, c->target_len); n += c->target_len;
+        if (c->host_len) {
+            memcpy(insp + n, "\nHost: ", 7); n += 7;
+            memcpy(insp + n, c->wire + c->host_off, c->host_len); n += c->host_len;
+        }
+        if (clean_body_len) {
+            memcpy(insp + n, "\n\n", 2); n += 2;
+            memcpy(insp + n, clean_body, clean_body_len); n += clean_body_len;
+        }
+        allowed = policy_ex("network.egress", "http", insp, n, deadline, NULL, NULL);
+        SecureZeroMemory(insp, insp_cap);
+        HeapFree(GetProcessHeap(), 0, insp);
+    }
+    if (clean_body) { SecureZeroMemory(clean_body, clean_body_len); HeapFree(GetProcessHeap(), 0, clean_body); }
+    if (inflated) { SecureZeroMemory(inflated, inflated_len); HeapFree(GetProcessHeap(), 0, inflated); }
+    if (dechunked) { SecureZeroMemory(dechunked, dechunked_len); HeapFree(GetProcessHeap(), 0, dechunked); }
+
+    if (allowed || lease_state() == LEASE_STOPPED) {
+        int ws_next = c->is_ws_upgrade;
+        int emitted = emit_fn(emit_ctx, c->wire, c->wire_len);
+        conn_reset_buffer(c);
+        c->state = ws_next ? CONN_WEBSOCKET : CONN_IDLE;
+        return emitted ? (int)chunk_len : -1;
+    }
+    size_t denied_len = c->wire_len;
+    conn_reset_buffer(c);
+    c->state = CONN_DENYING;
+    c->deny_return_mode = deny_mode();
+    return deny_fn(emit_ctx, c->deny_return_mode, chunk_len, denied_len);
+}
+
+/* RFC 6455 client WebSocket frame unmasking & DLP inspection */
+static int conn_process_websocket(ConnSlot *c, const unsigned char *data, size_t len,
+                                  void *emit_ctx, EmitFn emit_fn, DenyFn deny_fn) {
+    if (!conn_append(c, data, len)) {
+        conn_reset_buffer(c);
+        c->state = CONN_DENYING;
+        return deny_fn(emit_ctx, deny_mode(), len, len);
+    }
+    size_t off = 0;
+    while (off < c->wire_len) {
+        if (off + 2 > c->wire_len) break;
+        unsigned char b0 = c->wire[off];
+        unsigned char b1 = c->wire[off + 1];
+        unsigned char opcode = b0 & 0x0f;
+        int masked = (b1 & 0x80) != 0;
+        uint64_t plen = b1 & 0x7f;
+        size_t hdr = 2;
+        if (plen == 126) {
+            if (off + 4 > c->wire_len) break;
+            plen = ((uint64_t)c->wire[off + 2] << 8) | c->wire[off + 3];
+            hdr = 4;
+        } else if (plen == 127) {
+            if (off + 10 > c->wire_len) break;
+            plen = 0;
+            for (int k = 0; k < 8; ++k) plen = (plen << 8) | c->wire[off + 2 + k];
+            hdr = 10;
+        }
+        if (plen > BODY_LIMIT) {
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), len, (size_t)plen);
+        }
+        size_t mask_off = off + hdr;
+        size_t payload_off = mask_off + (masked ? 4u : 0u);
+        size_t frame_end = payload_off + (size_t)plen;
+        if (frame_end > c->wire_len) break; /* partial frame; wait for rest */
+
+        if (plen > 0 || (opcode != 0x8 && opcode != 0x9 && opcode != 0xa)) {
+            if (plen > 0) {
+                unsigned char *unmasked = HeapAlloc(GetProcessHeap(), 0, (size_t)plen + 1);
+                if (!unmasked) {
+                    conn_reset_buffer(c);
+                    c->state = CONN_DENYING;
+                    return deny_fn(emit_ctx, deny_mode(), len, (size_t)plen);
+                }
+                if (masked) {
+                    for (size_t i = 0; i < (size_t)plen; ++i)
+                        unmasked[i] = c->wire[payload_off + i] ^ c->wire[mask_off + (i & 3u)];
+                } else {
+                    memcpy(unmasked, c->wire + payload_off, (size_t)plen);
+                }
+                unsigned char *clean = NULL;
+                size_t clean_len = 0;
+                int ok_san = sanitize_utf8_for_dlp(unmasked, (size_t)plen, &clean, &clean_len, NULL);
+                SecureZeroMemory(unmasked, (size_t)plen);
+                HeapFree(GetProcessHeap(), 0, unmasked);
+                int allowed = 0;
+                if (ok_san && clean) {
+                    allowed = policy_ex("network.egress", "wss", clean, clean_len,
+                                        GetTickCount64() + DECISION_MS, NULL, NULL);
+                    SecureZeroMemory(clean, clean_len);
+                    HeapFree(GetProcessHeap(), 0, clean);
+                }
+                if (!allowed && lease_state() != LEASE_STOPPED) {
+                    conn_reset_buffer(c);
+                    c->state = CONN_DENYING;
+                    c->deny_return_mode = deny_mode();
+                    return deny_fn(emit_ctx, c->deny_return_mode, len, (size_t)plen);
+                }
+            }
+        }
+        off = frame_end;
+    }
+    if (off > 0) {
+        int emitted = emit_fn(emit_ctx, c->wire, off);
+        if (off == c->wire_len) {
+            conn_reset_buffer(c);
+        } else {
+            size_t rem = c->wire_len - off;
+            memmove(c->wire, c->wire + off, rem);
+            c->wire_len = rem;
+        }
+        if (!emitted) return -1;
+    }
+    return (int)len;
+}
+
+static int conn_process_write(ConnSlot *c, const unsigned char *data, size_t len,
+                              const char *raw_proto, void *emit_ctx,
+                              EmitFn emit_fn, DenyFn deny_fn) {
+    if (c->state == CONN_DENYING) {
+        if (request_prefix_ok(data, len)) {
+            conn_reset_buffer(c);
+            c->state = CONN_IDLE;
+        } else {
+            return deny_fn(emit_ctx, c->deny_return_mode, len, len);
+        }
+    }
+    if (c->state == CONN_WEBSOCKET) {
+        return conn_process_websocket(c, data, len, emit_ctx, emit_fn, deny_fn);
+    }
+    if (c->state == CONN_HTTP_BODY) {
+        if (!conn_append(c, data, len)) {
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), len, len);
+        }
+        size_t have = c->wire_len - c->body_start;
+        if (have < c->content_length) return (int)len;
+        if (have > c->content_length) {
+            /* Pipelined/malformed overflow: fail closed */
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), len, have);
+        }
+        return conn_decide_http(c, len, emit_ctx, emit_fn, deny_fn);
+    }
+    if (c->state == CONN_HTTP_CHUNKED) {
+        if (!conn_append(c, data, len)) {
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), len, len);
+        }
+        unsigned char *probe = NULL;
+        size_t probe_len = 0;
+        int dc = dechunk_http_body(c->wire + c->body_start, c->wire_len - c->body_start,
+                                   &probe, &probe_len);
+        if (probe) { SecureZeroMemory(probe, probe_len); HeapFree(GetProcessHeap(), 0, probe); }
+        if (dc == 0) return (int)len; /* keep buffering chunked body */
+        if (dc < 0) {
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), len, len);
+        }
+        return conn_decide_http(c, len, emit_ctx, emit_fn, deny_fn);
+    }
+    if (c->state == CONN_IDLE && !request_prefix_ok(data, len)) {
+        /* Raw non-HTTP/1.1 TCP / TLS / HTTP2 payload: inspect plaintext directly via DLP! */
+        unsigned char *clean = NULL;
+        size_t clean_len = 0;
+        size_t non_print = 0;
+        int allowed = 0;
+        if (sanitize_utf8_for_dlp(data, len, &clean, &clean_len, &non_print)) {
+            allowed = policy_ex("network.egress", raw_proto, clean, clean_len,
+                                GetTickCount64() + DECISION_MS, NULL, NULL);
+            SecureZeroMemory(clean, clean_len);
+            HeapFree(GetProcessHeap(), 0, clean);
+        }
+        if (allowed || lease_state() == LEASE_STOPPED) {
+            return emit_fn(emit_ctx, data, len) ? (int)len : -1;
+        }
+        c->state = CONN_DENYING;
+        c->deny_return_mode = deny_mode();
+        return deny_fn(emit_ctx, c->deny_return_mode, len, len);
+    }
+
+    /* CONN_IDLE with HTTP/1.1 method prefix, or CONN_HTTP_HDR continuation */
+    if (!conn_append(c, data, len)) {
+        conn_reset_buffer(c);
+        c->state = CONN_DENYING;
+        return deny_fn(emit_ctx, deny_mode(), len, len);
+    }
+    size_t hdr_end = 0;
+    if (!find_header_end(c->wire, c->wire_len, &hdr_end)) {
+        if (c->wire_len >= HEADER_LIMIT) {
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), len, c->wire_len);
+        }
+        c->state = CONN_HTTP_HDR;
+        return (int)len;
+    }
+    if (!parse_http1_general(c, hdr_end)) {
+        conn_reset_buffer(c);
+        c->state = CONN_DENYING;
+        return deny_fn(emit_ctx, deny_mode(), len, c->wire_len);
+    }
+    size_t body_have = c->wire_len - c->body_start;
+    if (c->is_chunked) {
+        unsigned char *probe = NULL;
+        size_t probe_len = 0;
+        int dc = dechunk_http_body(c->wire + c->body_start, body_have, &probe, &probe_len);
+        if (probe) { SecureZeroMemory(probe, probe_len); HeapFree(GetProcessHeap(), 0, probe); }
+        if (dc == 0) { c->state = CONN_HTTP_CHUNKED; return (int)len; }
+        if (dc < 0) {
+            conn_reset_buffer(c);
+            c->state = CONN_DENYING;
+            return deny_fn(emit_ctx, deny_mode(), len, len);
+        }
+        return conn_decide_http(c, len, emit_ctx, emit_fn, deny_fn);
+    }
+    if (c->content_length > 0 && body_have < c->content_length) {
+        c->state = CONN_HTTP_BODY;
+        return (int)len;
+    }
+    return conn_decide_http(c, len, emit_ctx, emit_fn, deny_fn);
+}
+
+/* ---- Layer 1: BoringSSL SSL_write + SSL_free gates ---- */
+
+static int ssl_emit(void *ctx, const unsigned char *buf, size_t len) {
+    void *ssl = ctx;
+    size_t off = 0;
+    while (off < len) {
+        size_t step = len - off;
+        if (step > 16384u) step = 16384u;
+        int w = original_ssl_write(ssl, buf + off, (int)step);
+        if (w <= 0) return 0;
+        off += (size_t)w;
+    }
+    return 1;
+}
+
+static int ssl_deny(void *ctx, int mode, size_t chunk_len, size_t policy_len) {
+    (void)ctx;
+    if (mode == DENY_KILL) fail_stop_len("policy_denied", policy_len, 1);
+    if (mode == DENY_RETURN0) return 0;
+    if (mode == DENY_RETURNLEN) return (int)chunk_len;
+    /* Push ERR_LIB_SSL(0x10) / SSL_R_BAD_LENGTH(0x6f) so SSL_get_error() returns SSL_ERROR_SSL(1)
+     * and Bun aborts the request immediately with ECONNRESET and zero retries. */
+    if (boringssl_err_put_error)
+        boringssl_err_put_error(0x10, 0, 0x6f, "ttrace_guard", 1);
+    return -1;
+}
+
+static int ssl_write_gate(void *ssl, const void *buf, int num) {
+    if (!ssl || !buf || num <= 0)
+        return original_ssl_write(ssl, buf, num);
+    int lease = lease_state();
+    if (lease == LEASE_STOPPED) {
+        ConnSlot *existing = conn_acquire(CONN_KIND_SSL, (uintptr_t)ssl, 0);
+        int busy = existing && existing->state != CONN_IDLE;
+        conn_release(existing);
+        if (!busy) return original_ssl_write(ssl, buf, num);
+    }
+    if (lease == LEASE_LOST) {
+        if (boringssl_err_put_error)
+            boringssl_err_put_error(0x10, 0, 0x6f, "ttrace_guard_lease_lost", 1);
+        return -1;
+    }
+    ConnSlot *slot = conn_acquire(CONN_KIND_SSL, (uintptr_t)ssl, 1);
+    if (!slot) {
+        if (boringssl_err_put_error)
+            boringssl_err_put_error(0x10, 0, 0x6f, "ttrace_guard_oom", 1);
+        return -1;
+    }
+    unsigned char *copy = HeapAlloc(GetProcessHeap(), 0, (size_t)num);
+    if (!copy || !read_bytes(buf, copy, (size_t)num)) {
+        if (copy) HeapFree(GetProcessHeap(), 0, copy);
+        conn_release(slot);
+        if (boringssl_err_put_error)
+            boringssl_err_put_error(0x10, 0, 0x6f, "ttrace_guard_read", 1);
+        return -1;
+    }
+    int rc = conn_process_write(slot, copy, (size_t)num, "tcp", ssl, ssl_emit, ssl_deny);
+    SecureZeroMemory(copy, (size_t)num);
+    HeapFree(GetProcessHeap(), 0, copy);
+    conn_release(slot);
+    return rc;
+}
+
+static void ssl_free_gate(void *ssl) {
+    if (ssl) conn_destroy(CONN_KIND_SSL, (uintptr_t)ssl);
+    original_ssl_free(ssl);
+}
+
+/* ---- Layer 2: WinSock (send / WSASend / sendto / WSASendTo / closesocket) ---- */
+
+typedef struct {
+    SOCKET s;
+    int flags;
+    LPWSABUF orig_bufs;
+    DWORD orig_count;
+    LPDWORD orig_sent;
+    LPWSAOVERLAPPED orig_ov;
+    LPWSAOVERLAPPED_COMPLETION_ROUTINE orig_cr;
+    int is_wsasend;
+    int wsasend_rc;
+} SockEmitCtx;
+
+static int sock_emit(void *vctx, const unsigned char *buf, size_t len) {
+    SockEmitCtx *ctx = (SockEmitCtx *)vctx;
+    if (ctx->is_wsasend && ctx->orig_ov != NULL) {
+        /* Preserve libuv IOCP completion semantics on overlapped sockets */
+        size_t total_orig = 0;
+        for (DWORD i = 0; i < ctx->orig_count; ++i) total_orig += ctx->orig_bufs[i].len;
+        if (len == total_orig && ctx->orig_count == 1 &&
+            !memcmp(buf, ctx->orig_bufs[0].buf, len)) {
+            ctx->wsasend_rc = original_wsasend(ctx->s, ctx->orig_bufs, ctx->orig_count,
+                                               ctx->orig_sent, (DWORD)ctx->flags,
+                                               ctx->orig_ov, ctx->orig_cr);
+            return ctx->wsasend_rc == 0 ||
+                   (ctx->wsasend_rc == SOCKET_ERROR && ws2_get_last_error &&
+                    ws2_get_last_error() == WSA_IO_PENDING);
+        }
+    }
+    size_t off = 0;
+    while (off < len) {
+        int chunk = (len - off > 65536u) ? 65536 : (int)(len - off);
+        int w = original_send(ctx->s, (const char *)(buf + off), chunk,
+                              ctx->is_wsasend ? 0 : ctx->flags);
+        if (w <= 0) {
+            if (w == SOCKET_ERROR && ws2_get_last_error &&
+                ws2_get_last_error() == WSAEWOULDBLOCK) {
+                Sleep(1);
+                continue;
+            }
+            return 0;
+        }
+        off += (size_t)w;
+    }
+    if (ctx->is_wsasend) {
+        if (ctx->orig_sent) *ctx->orig_sent = (DWORD)len;
+        ctx->wsasend_rc = 0;
+    }
+    return 1;
+}
+
+static int sock_deny(void *vctx, int mode, size_t chunk_len, size_t policy_len) {
+    SockEmitCtx *ctx = (SockEmitCtx *)vctx;
+    if (mode == DENY_KILL) fail_stop_len("policy_denied", policy_len, 1);
+    if (mode == DENY_RETURNLEN) return (int)chunk_len;
+    /* shutdown(SD_BOTH) stops uSockets/libuv WRITABLE event loops from spinning */
+    if (ws2_shutdown) ws2_shutdown(ctx->s, SD_BOTH);
+    if (ws2_set_last_error) ws2_set_last_error(WSAECONNRESET);
+    ctx->wsasend_rc = SOCKET_ERROR;
+    return SOCKET_ERROR;
+}
+
+static int WSAAPI ws2_send_gate(SOCKET s, const char *buf, int len, int flags) {
+    if (!buf || len <= 0) return original_send(s, buf, len, flags);
+    int lease = lease_state();
+    if (lease == LEASE_STOPPED) {
+        ConnSlot *ex = conn_acquire(CONN_KIND_SOCK, (uintptr_t)s, 0);
+        int busy = ex && ex->state != CONN_IDLE;
+        conn_release(ex);
+        if (!busy) return original_send(s, buf, len, flags);
+    }
+    if (lease == LEASE_LOST) {
+        if (ws2_shutdown) ws2_shutdown(s, SD_BOTH);
+        if (ws2_set_last_error) ws2_set_last_error(WSAECONNRESET);
+        return SOCKET_ERROR;
+    }
+    size_t skip = 0;
+    int was_tls = 0;
+    if (ws2_try_consume_tls(s, (const unsigned char *)buf, (size_t)len, &skip, &was_tls)) {
+        int sent = original_send(s, buf, len, flags);
+        size_t actual = sent > 0 ? (size_t)sent : 0;
+        ws2_update_tls_after_send(s, skip, (size_t)len, actual);
+        return sent;
+    }
+    if (was_tls) {
+        /* A verified TLS socket attempted to write unsealed/forged bytes: fail closed */
+        if (ws2_shutdown) ws2_shutdown(s, SD_BOTH);
+        if (ws2_set_last_error) ws2_set_last_error(WSAECONNRESET);
+        return SOCKET_ERROR;
+    }
+    /* Plaintext TCP socket (http://, ws://, raw TCP, or spoofed TLS header on raw TCP) */
+    ConnSlot *slot = conn_acquire(CONN_KIND_SOCK, (uintptr_t)s, 1);
+    if (!slot) {
+        if (ws2_shutdown) ws2_shutdown(s, SD_BOTH);
+        if (ws2_set_last_error) ws2_set_last_error(WSAECONNRESET);
+        return SOCKET_ERROR;
+    }
+    SockEmitCtx ectx = {0};
+    ectx.s = s;
+    ectx.flags = flags;
+    int rc = conn_process_write(slot, (const unsigned char *)buf, (size_t)len,
+                                "tcp", &ectx, sock_emit, sock_deny);
+    conn_release(slot);
+    return rc;
+}
+
+static int WSAAPI ws2_wsasend_gate(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
+                                   LPDWORD lpNumberOfBytesSent, DWORD dwFlags,
+                                   LPWSAOVERLAPPED lpOverlapped,
+                                   LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine) {
+    if (!lpBuffers || dwBufferCount == 0)
+        return original_wsasend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent,
+                                dwFlags, lpOverlapped, lpCompletionRoutine);
+    int lease = lease_state();
+    if (lease == LEASE_STOPPED) {
+        ConnSlot *ex = conn_acquire(CONN_KIND_SOCK, (uintptr_t)s, 0);
+        int busy = ex && ex->state != CONN_IDLE;
+        conn_release(ex);
+        if (!busy)
+            return original_wsasend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent,
+                                    dwFlags, lpOverlapped, lpCompletionRoutine);
+    }
+    if (lease == LEASE_LOST) {
+        if (ws2_shutdown) ws2_shutdown(s, SD_BOTH);
+        if (ws2_set_last_error) ws2_set_last_error(WSAECONNRESET);
+        return SOCKET_ERROR;
+    }
+    size_t total = 0;
+    for (DWORD i = 0; i < dwBufferCount; ++i) total += lpBuffers[i].len;
+    if (total == 0)
+        return original_wsasend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent,
+                                dwFlags, lpOverlapped, lpCompletionRoutine);
+    if (total > BODY_LIMIT + HEADER_LIMIT) {
+        if (ws2_shutdown) ws2_shutdown(s, SD_BOTH);
+        if (ws2_set_last_error) ws2_set_last_error(WSAECONNRESET);
+        return SOCKET_ERROR;
+    }
+    unsigned char *flat = NULL;
+    const unsigned char *view = NULL;
+    if (dwBufferCount == 1) {
+        view = (const unsigned char *)lpBuffers[0].buf;
+    } else {
+        flat = HeapAlloc(GetProcessHeap(), 0, total);
+        if (!flat) {
+            if (ws2_set_last_error) ws2_set_last_error(WSAENOBUFS);
+            return SOCKET_ERROR;
+        }
+        size_t off = 0;
+        for (DWORD i = 0; i < dwBufferCount; ++i) {
+            if (lpBuffers[i].len) {
+                memcpy(flat + off, lpBuffers[i].buf, lpBuffers[i].len);
+                off += lpBuffers[i].len;
+            }
+        }
+        view = flat;
+    }
+    size_t skip = 0;
+    int was_tls = 0;
+    if (ws2_try_consume_tls(s, view, total, &skip, &was_tls)) {
+        if (flat) HeapFree(GetProcessHeap(), 0, flat);
+        int rc = original_wsasend(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent,
+                                  dwFlags, lpOverlapped, lpCompletionRoutine);
+        size_t actual = 0;
+        if (rc == 0) actual = lpNumberOfBytesSent ? *lpNumberOfBytesSent : total;
+        else if (rc == SOCKET_ERROR && ws2_get_last_error && ws2_get_last_error() == WSA_IO_PENDING)
+            actual = total;
+        ws2_update_tls_after_send(s, skip, total, actual);
+        return rc;
+    }
+    if (was_tls) {
+        if (flat) HeapFree(GetProcessHeap(), 0, flat);
+        if (ws2_shutdown) ws2_shutdown(s, SD_BOTH);
+        if (ws2_set_last_error) ws2_set_last_error(WSAECONNRESET);
+        return SOCKET_ERROR;
+    }
+    ConnSlot *slot = conn_acquire(CONN_KIND_SOCK, (uintptr_t)s, 1);
+    if (!slot) {
+        if (flat) HeapFree(GetProcessHeap(), 0, flat);
+        if (ws2_shutdown) ws2_shutdown(s, SD_BOTH);
+        if (ws2_set_last_error) ws2_set_last_error(WSAECONNRESET);
+        return SOCKET_ERROR;
+    }
+    SockEmitCtx ectx = {0};
+    ectx.s = s;
+    ectx.flags = (int)dwFlags;
+    ectx.orig_bufs = lpBuffers;
+    ectx.orig_count = dwBufferCount;
+    ectx.orig_sent = lpNumberOfBytesSent;
+    ectx.orig_ov = lpOverlapped;
+    ectx.orig_cr = lpCompletionRoutine;
+    ectx.is_wsasend = 1;
+    int rc = conn_process_write(slot, view, total, "tcp", &ectx, sock_emit, sock_deny);
+    conn_release(slot);
+    if (flat) { SecureZeroMemory(flat, total); HeapFree(GetProcessHeap(), 0, flat); }
+    if (rc < 0) return SOCKET_ERROR;
+    if (lpNumberOfBytesSent && ectx.wsasend_rc == 0) *lpNumberOfBytesSent = (DWORD)total;
+    return ectx.wsasend_rc;
+}
+
+static uint16_t sockaddr_port_be(const struct sockaddr *to, int tolen) {
+    if (!to) return 0;
+    if (to->sa_family == AF_INET && tolen >= (int)sizeof(struct sockaddr_in)) {
+        const unsigned char *p = (const unsigned char *)&((const struct sockaddr_in *)to)->sin_port;
+        return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+    }
+    if (to->sa_family == AF_INET6 && tolen >= (int)sizeof(struct sockaddr_in6)) {
+        const unsigned char *p = (const unsigned char *)&((const struct sockaddr_in6 *)to)->sin6_port;
+        return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+    }
+    return 0;
+}
+
+/* Extract DNS QNAME from a standard RFC 1035 DNS query packet (header=12 bytes) */
+static size_t extract_dns_qname(const unsigned char *pkt, size_t len, char *out, size_t cap) {
+    if (len < 14 || cap < 8) return 0;
+    size_t p = 12, w = 0;
+    memcpy(out, "DNS ", 4); w = 4;
+    int labels = 0;
+    while (p < len && labels++ < 64) {
+        unsigned char llen = pkt[p++];
+        if (llen == 0) break;
+        if ((llen & 0xc0) != 0 || p + llen > len) return 0;
+        if (w > 4 && w + 1 < cap) out[w++] = '.';
+        for (unsigned char k = 0; k < llen && w + 1 < cap; ++k) {
+            unsigned char ch = pkt[p + k];
+            out[w++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+        }
+        p += llen;
+    }
+    out[w] = 0;
+    return w > 4 ? w : 0;
+}
+
+static int udp_inspect_allowed(const unsigned char *data, size_t len,
+                               const struct sockaddr *to, int tolen) {
+    uint16_t port = sockaddr_port_be(to, tolen);
+    if (port == 443) return 0; /* Block QUIC/HTTP3 UDP to force TLS/TCP via SSL_write */
+    if (port == 53) {
+        char qname[512];
+        size_t qlen = extract_dns_qname(data, len, qname, sizeof(qname));
+        if (!qlen) return 0;
+        return policy_ex("network.egress", "udp", (const unsigned char *)qname, qlen,
+                         GetTickCount64() + DECISION_MS, NULL, NULL);
+    }
+    unsigned char *clean = NULL;
+    size_t clean_len = 0, bad = 0;
+    if (!sanitize_utf8_for_dlp(data, len, &clean, &clean_len, &bad)) return 0;
+    /* Block opaque/encrypted non-DNS UDP payloads (>35% non-printable bytes) */
+    int allowed = 0;
+    if (len == 0 || bad * 100u <= len * 35u) {
+        allowed = policy_ex("network.egress", "udp", clean, clean_len,
+                            GetTickCount64() + DECISION_MS, NULL, NULL);
+    }
+    SecureZeroMemory(clean, clean_len);
+    HeapFree(GetProcessHeap(), 0, clean);
+    return allowed;
+}
+
+static int WSAAPI ws2_sendto_gate(SOCKET s, const char *buf, int len, int flags,
+                                  const struct sockaddr *to, int tolen) {
+    if (!buf || len <= 0) return original_sendto(s, buf, len, flags, to, tolen);
+    int lease = lease_state();
+    if (lease == LEASE_STOPPED) return original_sendto(s, buf, len, flags, to, tolen);
+    if (lease == LEASE_LOST || !udp_inspect_allowed((const unsigned char *)buf, (size_t)len, to, tolen)) {
+        if (ws2_set_last_error) ws2_set_last_error(WSAEACCES);
+        return SOCKET_ERROR;
+    }
+    return original_sendto(s, buf, len, flags, to, tolen);
+}
+
+static int WSAAPI ws2_wsasendto_gate(SOCKET s, LPWSABUF lpBuffers, DWORD dwBufferCount,
+                                     LPDWORD lpNumberOfBytesSent, DWORD dwFlags,
+                                     const struct sockaddr *lpTo, int iTolen,
+                                     LPWSAOVERLAPPED lpOverlapped,
+                                     LPWSAOVERLAPPED_COMPLETION_ROUTINE lpCompletionRoutine) {
+    if (!lpBuffers || dwBufferCount == 0)
+        return original_wsasendto(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent,
+                                  dwFlags, lpTo, iTolen, lpOverlapped, lpCompletionRoutine);
+    int lease = lease_state();
+    if (lease == LEASE_STOPPED)
+        return original_wsasendto(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent,
+                                  dwFlags, lpTo, iTolen, lpOverlapped, lpCompletionRoutine);
+    if (lease == LEASE_LOST) {
+        if (ws2_set_last_error) ws2_set_last_error(WSAEACCES);
+        return SOCKET_ERROR;
+    }
+    size_t total = 0;
+    for (DWORD i = 0; i < dwBufferCount; ++i) total += lpBuffers[i].len;
+    if (total == 0)
+        return original_wsasendto(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent,
+                                  dwFlags, lpTo, iTolen, lpOverlapped, lpCompletionRoutine);
+    if (total > 65536u) {
+        if (ws2_set_last_error) ws2_set_last_error(WSAEACCES);
+        return SOCKET_ERROR;
+    }
+    unsigned char *flat = HeapAlloc(GetProcessHeap(), 0, total);
+    if (!flat) {
+        if (ws2_set_last_error) ws2_set_last_error(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
+    size_t off = 0;
+    for (DWORD i = 0; i < dwBufferCount; ++i) {
+        if (lpBuffers[i].len) {
+            memcpy(flat + off, lpBuffers[i].buf, lpBuffers[i].len);
+            off += lpBuffers[i].len;
+        }
+    }
+    int allowed = udp_inspect_allowed(flat, total, lpTo, iTolen);
+    SecureZeroMemory(flat, total);
+    HeapFree(GetProcessHeap(), 0, flat);
+    if (!allowed) {
+        if (ws2_set_last_error) ws2_set_last_error(WSAEACCES);
+        return SOCKET_ERROR;
+    }
+    return original_wsasendto(s, lpBuffers, dwBufferCount, lpNumberOfBytesSent,
+                              dwFlags, lpTo, iTolen, lpOverlapped, lpCompletionRoutine);
+}
+
+static int WSAAPI ws2_closesocket_gate(SOCKET s) {
+    sock_remove(s);
+    conn_destroy(CONN_KIND_SOCK, (uintptr_t)s);
+    return original_closesocket(s);
+}
+
+#endif /* TTRACE_BORINGSSL_DUAL_LAYER */
+
 static DWORD WINAPI initialize(void *ignored) {
     (void)ignored;
     FILETIME created, exited, kernel, user;
@@ -1251,8 +2652,55 @@ static DWORD WINAPI initialize(void *ignored) {
     if (!policy("native.initialize", NULL, 0, GetTickCount64() + DECISION_MS, NULL, NULL))
         return 3;
     unsigned char *base = (unsigned char *)GetModuleHandleW(NULL);
+    if (!base) return 4;
+#if TTRACE_BORINGSSL_DUAL_LAYER
+    const unsigned char ssl_write_prefix[] = SSL_WRITE_PREFIX_BYTES;
+    const unsigned char err_put_prefix[] = ERR_PUT_ERROR_PREFIX_BYTES;
+    const unsigned char seal_prefix[] = TLS_SEAL_RECORD_PREFIX_BYTES;
+    if (memcmp(base + SSL_WRITE_RVA, ssl_write_prefix, sizeof(ssl_write_prefix)) ||
+        memcmp(base + ERR_PUT_ERROR_RVA, err_put_prefix, sizeof(err_put_prefix)) ||
+        memcmp(base + TLS_SEAL_RECORD_RVA, seal_prefix, sizeof(seal_prefix)))
+        return 4;
+#if defined(SSL_FREE_RVA) && defined(SSL_FREE_PREFIX_BYTES)
+    const unsigned char ssl_free_prefix[] = SSL_FREE_PREFIX_BYTES;
+    if (memcmp(base + SSL_FREE_RVA, ssl_free_prefix, sizeof(ssl_free_prefix)))
+        return 4;
+#endif
+    boringssl_err_put_error = (ErrPutErrorFn)(base + ERR_PUT_ERROR_RVA);
+    HMODULE ws2 = LoadLibraryW(L"ws2_32.dll");
+    if (!ws2) return 4;
+    ws2_shutdown = (ShutdownFn)(void *)GetProcAddress(ws2, "shutdown");
+    ws2_set_last_error = (WsaSetLastErrorFn)(void *)GetProcAddress(ws2, "WSASetLastError");
+    ws2_get_last_error = (WsaGetLastErrorFn)(void *)GetProcAddress(ws2, "WSAGetLastError");
+    if (!ws2_shutdown || !ws2_set_last_error || !ws2_get_last_error) return 4;
+    prepare_synthetic();
+    record_diag_sizes("boringssl_dual_layer", (size_t)deny_mode(), 0, 0);
+    if (MH_Initialize() != MH_OK) return 5;
+    if (MH_CreateHook(base + SSL_WRITE_RVA, ssl_write_gate,
+                      (LPVOID *)&original_ssl_write) != MH_OK ||
+        MH_CreateHook(base + TLS_SEAL_RECORD_RVA, tls_seal_record_gate,
+                      (LPVOID *)&original_tls_seal_record) != MH_OK ||
+#if defined(SSL_FREE_RVA) && defined(SSL_FREE_PREFIX_BYTES)
+        MH_CreateHook(base + SSL_FREE_RVA, ssl_free_gate,
+                      (LPVOID *)&original_ssl_free) != MH_OK ||
+#endif
+        MH_CreateHookApi(L"ws2_32", "send", ws2_send_gate,
+                         (LPVOID *)&original_send) != MH_OK ||
+        MH_CreateHookApi(L"ws2_32", "WSASend", ws2_wsasend_gate,
+                         (LPVOID *)&original_wsasend) != MH_OK ||
+        MH_CreateHookApi(L"ws2_32", "sendto", ws2_sendto_gate,
+                         (LPVOID *)&original_sendto) != MH_OK ||
+        MH_CreateHookApi(L"ws2_32", "WSASendTo", ws2_wsasendto_gate,
+                         (LPVOID *)&original_wsasendto) != MH_OK ||
+        MH_CreateHookApi(L"ws2_32", "closesocket", ws2_closesocket_gate,
+                         (LPVOID *)&original_closesocket) != MH_OK ||
+        MH_CreateHookApi(L"kernelbase", "CreateProcessW", create_process_gate,
+                         (LPVOID *)&original_create_process) != MH_OK) {
+        MH_Uninitialize(); return 6;
+    }
+#else
     const unsigned char prefix[] = REQUEST_PREFIX_BYTES;
-    if (!base || memcmp(base + REQUEST_RVA, prefix, sizeof(prefix))) return 4;
+    if (memcmp(base + REQUEST_RVA, prefix, sizeof(prefix))) return 4;
 #if defined(READ_RVA) && defined(READ_PREFIX_BYTES)
     const unsigned char read_prefix[] = READ_PREFIX_BYTES;
     if (memcmp(base + READ_RVA, read_prefix, sizeof(read_prefix))) return 4;
@@ -1266,6 +2714,7 @@ static DWORD WINAPI initialize(void *ignored) {
                          (LPVOID *)&original_create_process) != MH_OK) {
         MH_Uninitialize(); return 6;
     }
+#endif
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
         MH_Uninitialize(); return 7;
     }
@@ -1284,6 +2733,82 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void *reserved) {
     }
     return TRUE;
 }
+
+#ifdef TTRACE_DUAL_LAYER_SELFTEST
+#if !TTRACE_BORINGSSL_DUAL_LAYER
+#error "TTRACE_DUAL_LAYER_SELFTEST requires dual-layer defines"
+#endif
+int main(void) {
+    /* 1. Cryptographic tls_seal_record bridge: authentic records pass; forged TLS header fails */
+    unsigned char rec1[21] = {0x16, 0x03, 0x01, 0x00, 0x10, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    unsigned char rec2[6]  = {0x14, 0x03, 0x03, 0x00, 0x01, 0x01};
+    unsigned char forged[21];
+    memcpy(forged, rec1, sizeof(rec1));
+    forged[20] ^= 0x55;
+    seal_register(rec1, sizeof(rec1));
+    seal_register(rec2, sizeof(rec2));
+    seal_register(rec2, sizeof(rec2)); /* duplicate CCS record */
+    unsigned char batch[27];
+    memcpy(batch, rec1, sizeof(rec1));
+    memcpy(batch + sizeof(rec1), rec2, sizeof(rec2));
+    size_t skip = 0; int was_tls = 0;
+    if (!ws2_try_consume_tls((SOCKET)101, batch, sizeof(batch), &skip, &was_tls)) return 11;
+    ws2_update_tls_after_send((SOCKET)101, skip, sizeof(batch), 10); /* partial TCP write */
+    /* Remaining 17 bytes pass without re-consuming seal table */
+    if (!ws2_try_consume_tls((SOCKET)101, batch + 10, 17, &skip, &was_tls) || skip != 17) return 12;
+    ws2_update_tls_after_send((SOCKET)101, skip, 17, 17);
+    /* Second identical CCS record still matches once, third fails */
+    if (!ws2_try_consume_tls((SOCKET)101, rec2, sizeof(rec2), &skip, &was_tls)) return 13;
+    if (ws2_try_consume_tls((SOCKET)101, rec2, sizeof(rec2), &skip, &was_tls)) return 14;
+    /* Forged TLS header on raw socket MUST be rejected by tls_seal_record bridge */
+    if (ws2_try_consume_tls((SOCKET)102, forged, sizeof(forged), &skip, &was_tls)) return 15;
+    sock_remove((SOCKET)101);
+
+    /* 2. Transfer-Encoding: chunked dechunker */
+    const unsigned char chunked[] = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    unsigned char *dec = NULL; size_t dec_len = 0;
+    if (dechunk_http_body(chunked, sizeof(chunked) - 1, &dec, &dec_len) != 1 ||
+        dec_len != 11 || memcmp(dec, "hello world", 11)) return 21;
+    HeapFree(GetProcessHeap(), 0, dec);
+
+    /* 3. RFC 1035 DNS QNAME extractor */
+    const unsigned char dns_pkt[] = {
+        0x12,0x34, 0x01,0x00, 0x00,0x01, 0x00,0x00, 0x00,0x00, 0x00,0x00,
+        3,'a','p','i', 9,'a','n','t','h','r','o','p','i','c', 3,'c','o','m', 0,
+        0x00,0x01, 0x00,0x01
+    };
+    char qname[128] = {0};
+    if (!extract_dns_qname(dns_pkt, sizeof(dns_pkt), qname, sizeof(qname)) ||
+        strcmp(qname, "DNS api.anthropic.com")) return 31;
+
+    /* 4. UTF-8 sanitization preserves Chinese UTF-8 & neutralizes invalid binary */
+    const unsigned char mixed[] = {0xe6,0xb5,0x8b, 0xff, 0xfe, 'O', 'K'};
+    unsigned char *san = NULL; size_t san_len = 0, bad = 0;
+    if (!sanitize_utf8_for_dlp(mixed, sizeof(mixed), &san, &san_len, &bad) ||
+        bad != 2 || san_len != 7 || memcmp(san, "\xe6\xb5\x8b  OK", 7)) return 41;
+    HeapFree(GetProcessHeap(), 0, san);
+
+    /* 5. General HTTP/1.1 parser: PUT, GET, Upgrade: websocket, unknown encoding */
+    ConnSlot c = {0};
+    const unsigned char put_req[] =
+        "PUT /upload?k=v HTTP/1.1\r\nHost: ex.local\r\nContent-Length: 4\r\nContent-Encoding: br\r\n\r\ntest";
+    if (!conn_append(&c, put_req, sizeof(put_req) - 1)) return 51;
+    size_t hend = 0;
+    if (!find_header_end(c.wire, c.wire_len, &hend) || !parse_http1_general(&c, hend)) return 52;
+    if (c.is_model || c.content_length != 4 || !c.unknown_encoding) return 53;
+    conn_reset_buffer(&c);
+
+    const unsigned char ws_req[] =
+        "GET /ws HTTP/1.1\r\nHost: ex.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+    if (!conn_append(&c, ws_req, sizeof(ws_req) - 1)) return 54;
+    if (!find_header_end(c.wire, c.wire_len, &hend) || !parse_http1_general(&c, hend) || !c.is_ws_upgrade)
+        return 55;
+    conn_reset_buffer(&c);
+
+    puts("{\"result\":\"PASS\",\"checks\":5}");
+    return 0;
+}
+#endif
 
 #ifdef TTRACE_GZIP_PROBE
 /* Standalone test entry; the production DLL is built without this define. */
