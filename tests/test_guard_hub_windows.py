@@ -24,7 +24,8 @@ def test_batch_launch_bootstraps_locked_project_and_forwards_arguments(tmp_path)
     shutil.copyfile(hub.ROOT / "guard-service.bat", project / "guard-service.bat")
     (project / "pyproject.toml").write_text(
         '[project]\nname = "launcher-fixture"\nversion = "0.1.0"\n'
-        'requires-python = ">=3.12"\n[project.optional-dependencies]\nnative-build = []\n',
+        'requires-python = ">=3.12"\n[project.optional-dependencies]\n'
+        'native-build = []\nclaude-adapt = []\n',
         encoding="utf-8")
     (scripts / "guard_hub.py").write_text(
         "import sys\nprint('arguments', *sys.argv[1:])\nsys.exit(7 if 'stop' in sys.argv else 0)\n",

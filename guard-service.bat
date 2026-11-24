@@ -18,7 +18,7 @@ popd
 exit /b 2
 
 :sync
-uv.exe sync --locked --inexact --extra native-build --quiet
+uv.exe sync --locked --inexact --extra native-build --extra claude-adapt --quiet
 if errorlevel 1 goto finish
 
 :run

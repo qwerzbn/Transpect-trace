@@ -106,7 +106,11 @@ def status() -> int:
     if not state:
         print("Claude 驻守服务未运行过")
         return 1
-    print(f"Claude 防护：{'运行中' if running else '未运行'}；固定版：{state['target_version']}")
+    print(f"Claude 防护：{'运行中' if running else '未运行'}；当前版本：{state['target_version']}")
+    if state.get("adapted_versions"):
+        print(f"已自动适配版本：{', '.join(state['adapted_versions'])}")
+    if state.get("adapting"):
+        print(f"正在后台适配：{', '.join(state['adapting'])}")
     overall = state["overall"] if running or state["overall"] == "FAILED_CLOSED" else "STOPPED"
     print(f"当前状态：{overall}")
     print(f"模型路径验收：{state['coverage']['reason']}")
@@ -161,14 +165,36 @@ def watch() -> int:
 
 
 def build() -> int:
-    pin = svc.load_pin()
     binary = svc.installed_claude()
+    pin = (svc.pin_for_binary(svc.common.file_sha256(binary))
+           if binary.is_file() else None) or svc.load_pin()
     try:
         print(svc.ensure_dll(pin, binary))
         return 0
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Claude 固定版构建失败：{error}", file=sys.stderr)
         return 1
+
+
+def adapt(exe: Path | None = None, *, force: bool = False,
+          no_download: bool = False, no_dynamic: bool = False) -> int:
+    from transpect_trace.guard.claude_adapt import adapt_claude_binary
+
+    binary = (exe or svc.installed_claude()).resolve(strict=True)
+    result = adapt_claude_binary(
+        binary,
+        allow_profile_download=not no_download,
+        allow_dynamic_tier3=not no_dynamic,
+        force=force,
+        log=lambda message: _log(message, background=False),
+    )
+    if result.success:
+        print(f"PASS: {result.version} ({result.binary_sha256[:12]}…) -> {result.rva} "
+              f"[{result.tier}/{result.method}] pin={result.pin_path}")
+        return 0
+    print(f"FAIL: {result.version} ({result.binary_sha256[:12]}…): {result.error}",
+          file=sys.stderr)
+    return 1
 
 
 def install() -> int:
@@ -213,6 +239,11 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command")
     command = commands.add_parser("start", help="监视固定版 Claude（默认）")
     command.add_argument("--background", action="store_true", help="无窗口运行")
+    adapt_cmd = commands.add_parser("adapt", help="手动触发本机自动定位、编译与隔离自验")
+    adapt_cmd.add_argument("--exe", type=Path, default=None, help="目标 claude.exe 路径")
+    adapt_cmd.add_argument("--force", action="store_true", help="忽略已有本地 pin 强制重验")
+    adapt_cmd.add_argument("--no-download", action="store_true", help="禁用 Tier 2 联网下载 Bun profile")
+    adapt_cmd.add_argument("--no-dynamic", action="store_true", help="禁用 Tier 3 Frida 栈回溯")
     for name, help_text in (("status", "显示每个 Claude 进程状态"),
                             ("watch", "只读持续显示状态，关闭窗口不停止守护器"),
                             ("stop", "主动停止 Native 防护并撤销 VM 网络规则"),
@@ -224,6 +255,9 @@ def main() -> int:
     choice = args.command or "start"
     if choice == "start":
         return start(getattr(args, "background", False))
+    if choice == "adapt":
+        return adapt(args.exe, force=args.force,
+                     no_download=args.no_download, no_dynamic=args.no_dynamic)
     return {"status": status, "watch": watch, "stop": stop, "build": build,
             "install": install, "uninstall": uninstall}[choice]()
 

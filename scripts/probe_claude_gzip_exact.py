@@ -1,7 +1,9 @@
 """Exercise the production Native gzip rewrite without a live Claude process."""
 from __future__ import annotations
 
+import argparse
 import json
+from pathlib import Path
 import subprocess
 import sys
 
@@ -12,8 +14,11 @@ from transpect_trace.guard import claude_service as svc  # noqa: E402
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=None)
+    args = parser.parse_args()
     pin = svc.load_pin()
-    binary = svc.installed_claude()
+    binary = (args.binary or svc.installed_claude()).resolve(strict=True)
     svc.check_binary(pin, binary)
     output = ROOT / "build" / "claude-guard-lab" / pin["claude_code_version"] / "gzip-exact-probe.exe"
     output.parent.mkdir(parents=True, exist_ok=True)

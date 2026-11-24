@@ -30,12 +30,6 @@
 #ifndef REQUEST_PREFIX_BYTES
 #error "Validated Claude request entry bytes are required"
 #endif
-#ifndef READ_RVA
-#error "A validated Claude read RVA is required"
-#endif
-#ifndef READ_PREFIX_BYTES
-#error "Validated Claude read entry bytes are required"
-#endif
 #ifndef TTRACE_EXPECTED_HASH
 #error "The exact Claude executable SHA-256 is required"
 #endif
@@ -87,10 +81,11 @@ typedef struct {
     size_t length;
     size_t sent;
     size_t first_length;
-    /* Buffering fallback (no R9 snapshot): accumulate wire bytes across
-     * writer calls, decide when the complete body has arrived, then flush
-     * or deny. Used when the interactive TUI writer ABI differs from the
-     * validated print-mode snapshot ABI. */
+    /* Buffering path: accumulate wire bytes across writer calls, decide when
+     * the complete body has arrived, then flush or soft-deny. Note: Bun's
+     * NewSocketHandler<true>::write receives a stack-temporary socket wrapper
+     * in RCX whose address changes across chunks of the same request, so
+     * continuation tracking stays thread-local rather than keyed by RCX. */
     int buffering;
     int gzip_encoding;
     unsigned char *wire;
@@ -1092,9 +1087,13 @@ redaction_denied:
 }
 
 static int request_prefix_ok(const unsigned char *data, size_t length) {
-    return length >= 5 && (!memcmp(data, "POST ", 5) ||
-                           !memcmp(data, "HEAD ", 5) ||
-                           !memcmp(data, "GET /", 5));
+    return (length >= 5 && (!memcmp(data, "POST ", 5) ||
+                            !memcmp(data, "HEAD ", 5) ||
+                            !memcmp(data, "GET /", 5)))
+        || (length >= 4 && !memcmp(data, "PUT ", 4))
+        || (length >= 6 && !memcmp(data, "PATCH ", 6))
+        || (length >= 7 && !memcmp(data, "DELETE ", 7))
+        || (length >= 8 && !memcmp(data, "OPTIONS ", 8));
 }
 
 static uintptr_t request_gate(void *context, const unsigned char *data,
@@ -1118,11 +1117,15 @@ static uintptr_t request_gate(void *context, const unsigned char *data,
     if (!length || length > BODY_LIMIT + HEADER_LIMIT)
         fail_stop_len("bad_length", length, request_prefix_ok(data, length));
     if (pending.buffering) {
-        /* Wire-byte accumulation for a request whose body was not available
-         * as one snapshot. Nothing is forwarded until the complete body has
-         * been buffered and the local decision has been made. */
-        if (request_prefix_ok(data, length))
-            fail_stop_len("buffering_new_request", length, 1);
+        /* Allow non-POST background probes (GET/HEAD) to pass through without
+         * disturbing an in-flight buffered model POST; interleaved POSTs still
+         * fail closed. */
+        if (request_prefix_ok(data, length)) {
+            if (length >= 5 && !memcmp(data, "POST ", 5))
+                fail_stop_len("buffering_new_request", length, 1);
+            record_diag("pass_through_mid_buffer", data, length);
+            return original_request(context, data, length, cursor);
+        }
         size_t remaining = pending.length - pending.sent;
         if (!length || length > remaining)
             fail_stop_len("buffering_overflow", length, 0);
@@ -1175,7 +1178,6 @@ static uintptr_t request_gate(void *context, const unsigned char *data,
         }
         return result;
     }
-    ULONGLONG deadline = GetTickCount64() + DECISION_MS;
     unsigned char *first = HeapAlloc(GetProcessHeap(), 0, length);
     if (!first || !read_bytes(data, first, length))
         fail_stop_len("first_read", length, request_prefix_ok(data, length));
@@ -1250,9 +1252,11 @@ static DWORD WINAPI initialize(void *ignored) {
         return 3;
     unsigned char *base = (unsigned char *)GetModuleHandleW(NULL);
     const unsigned char prefix[] = REQUEST_PREFIX_BYTES;
-    const unsigned char read_prefix[] = READ_PREFIX_BYTES;
     if (!base || memcmp(base + REQUEST_RVA, prefix, sizeof(prefix))) return 4;
+#if defined(READ_RVA) && defined(READ_PREFIX_BYTES)
+    const unsigned char read_prefix[] = READ_PREFIX_BYTES;
     if (memcmp(base + READ_RVA, read_prefix, sizeof(read_prefix))) return 4;
+#endif
     prepare_synthetic();
     record_diag_sizes("read_gate_disabled", (size_t)deny_mode(), 0, 0);
     if (MH_Initialize() != MH_OK) return 5;

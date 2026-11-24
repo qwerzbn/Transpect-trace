@@ -118,6 +118,7 @@ def service_snapshot(name: str, state: dict, *, running: bool, now: datetime | N
               else "ATTENTION" if any(r["state"] in {"FAILED", "UNSUPPORTED_VERSION", "ATTACH_DISABLED",
                                                      "WAITING_ACCEPTANCE", "FAILED_CLOSED"} for r in rows)
               else "HOOK_READY_LIMITED" if any(r["state"] == "HOOK_READY_LIMITED" for r in rows)
+              else "ADAPTING" if (any(r["state"] == "ADAPTING" for r in rows) or state.get("adapting"))
               else "WATCHING")
     return {"name": name, "running": running, "status": status, "state_age_seconds": age,
             "supervisor_pid": state.get("supervisor_pid"), "processes": rows,

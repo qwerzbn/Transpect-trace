@@ -484,6 +484,24 @@ wheels = [
 ]
 
 [[package]]
+name = "capstone"
+version = "5.0.9"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/39/01/6516910f546fbb996068207b9dd0229b14bc8dae223114d5e0e27d3cad11/capstone-5.0.9.tar.gz", hash = "sha256:0429af292ddc604d3c9344696807e281d5e728db029f00e6a4ea9e3bff1aac9e", size = 2947300, upload-time = "2026-05-28T16:05:57.968Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/da/f3/43f4dbfc36c7740d512621a9d42b276ac21bb6ca7cb974d4c8a19060d387/capstone-5.0.9-py3-none-macosx_10_9_universal2.whl", hash = "sha256:58a874d9a6cb15122135b1385a782e5b54c8a4d9396161b6498465046d2e0442", size = 2195391, upload-time = "2026-05-28T16:05:45.515Z" },
+    { url = "https://files.pythonhosted.org/packages/70/74/d00de02c62ce864c6b43796c524516ea064e3e6fc1327d452f78270e8323/capstone-5.0.9-py3-none-macosx_10_9_x86_64.whl", hash = "sha256:8c4a1d7134d7d5290e5d77066500385f2c7a4bf66835ccbfde5180042d508b3c", size = 1190392, upload-time = "2026-05-28T16:05:46.953Z" },
+    { url = "https://files.pythonhosted.org/packages/42/9a/4eecfbc94961cda70301fd13de69042be1943bee456e37bc1369840601b1/capstone-5.0.9-py3-none-macosx_11_0_arm64.whl", hash = "sha256:fc269c5082e17d7f9f265cd6980e2fdc6ab572df913951d76db0357e06b8001d", size = 1202361, upload-time = "2026-05-28T16:05:48.1Z" },
+    { url = "https://files.pythonhosted.org/packages/45/d9/dbeadb9fcd461e608ce79b1cb647fed6baa812fa6e1c68b0ba5ef81291af/capstone-5.0.9-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:41772ad0c71aa5d3e97d541e802593c2e71fb94ac7e20d4202f97ce2a3eb8ed5", size = 1461016, upload-time = "2026-05-28T16:05:49.554Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/39/17747862222bb062e86b501f1f148d5ff589b77908b080d30f7f085cbfb7/capstone-5.0.9-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:273fd8d747d2e35c88f91450be51a603ecfaafb00d96d9f315dcb8689c86193e", size = 1485316, upload-time = "2026-05-28T16:05:50.721Z" },
+    { url = "https://files.pythonhosted.org/packages/12/56/9a694f60f5b26612039d975c1c84d2ad8fd0ad839b0b1058dbe68dd32b0b/capstone-5.0.9-py3-none-manylinux_2_5_i686.manylinux1_i686.manylinux_2_17_i686.manylinux2014_i686.whl", hash = "sha256:1f5871b57e987d5bf23b531fbe868211b74ad750fa9b830a3d3cdc4956bc0ae3", size = 1483221, upload-time = "2026-05-28T16:05:51.925Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/74/c178ac241892bb3668b633065bdbe6dc719c2aa54668d68a8e23a6753525/capstone-5.0.9-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:69064219c814ad64af35469a7c4ddd19b730cacb96a1a796435ccde0e1567d05", size = 1459140, upload-time = "2026-05-28T16:05:53.182Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/f3/3865a0371603994f8bf521595b3072080bfe1b715f8bd080988d026dd2a1/capstone-5.0.9-py3-none-musllinux_1_2_i686.whl", hash = "sha256:0cc3b1ec319ab0530efc6b181491b77dd3373c81b6dbcf2f05a80e3d8dd61d5e", size = 1488205, upload-time = "2026-05-28T16:05:54.31Z" },
+    { url = "https://files.pythonhosted.org/packages/09/a1/39a575aa27a35b43b0ad93065a1803dba39038060eccfb29031d82e3fb2c/capstone-5.0.9-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:cfec34e6e01472fe60850c87c5bea9918c274fa2a605b510e6489bf87c0c9960", size = 1488865, upload-time = "2026-05-28T16:05:55.603Z" },
+    { url = "https://files.pythonhosted.org/packages/50/e6/6f06fdb6a9ed32b2f7cd9c036b92d5324112c3ef7080f2c71efc367d40dd/capstone-5.0.9-py3-none-win_amd64.whl", hash = "sha256:732cedbbb56d42e723f14d7af6387f1454194a820b4b96b56d1e53f865ef85d0", size = 1273459, upload-time = "2026-05-28T16:05:56.73Z" },
+]
+
+[[package]]
 name = "certifi"
 version = "2026.10.23"
 source = { registry = "https://pypi.org/simple" }
@@ -753,6 +771,27 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/26/00/35d85dcce6c57fdc871f3867d465d780f302a175ea360f62533f12b27e2b/flask-3.1.3.tar.gz", hash = "sha256:0ef0e52b8a9cd932855379197dd8f94047b359ca0a78695144304cb45f87c9eb", size = 759004, upload-time = "2026-02-19T05:00:57.678Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/7f/9c/34f6962f9b9e9c71f6e5ed806e0d0ff03c9d1b0b2340088a0cf4bce09b18/flask-3.1.3-py3-none-any.whl", hash = "sha256:f4bcbefc124291925f1a26446da31a5178f9483862233b23c0c96a20701f670c", size = 103424, upload-time = "2026-02-19T05:00:56.027Z" },
+]
+
+[[package]]
+name = "frida"
+version = "17.27.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/fc/d9/c0894211d0fc1b8df984bc47af623a4109f42c3dd45940418d5867881d5a/frida-17.27.5.tar.gz", hash = "sha256:a4011720d7cfc4e8e06c8c167b91cb52491722928e5e38ada7f457c261d7f0ee", size = 1114983, upload-time = "2026-11-23T23:27:50.536Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/b7/089b0221ca3f45de6e7f6da872b7c3e9a5796ed66966e94d57fe1662f497/frida-17.27.5-cp37-abi3-macosx_10_13_x86_64.whl", hash = "sha256:987f929153b6796dfcce88a2e973c2d5ea8d39b8a5b64925fe856de8f378d1c0", size = 35100960, upload-time = "2026-11-23T23:27:12.707Z" },
+    { url = "https://files.pythonhosted.org/packages/53/f7/12dfb57fbd175f771456be333f3538c224258c77da6c7ec9a336c99c043a/frida-17.27.5-cp37-abi3-macosx_11_0_arm64.whl", hash = "sha256:2a5490ed2541c465f805ba650eebc23b442a06c6f9e328f985f0d5ad535006e1", size = 48304118, upload-time = "2026-11-23T23:27:17.265Z" },
+    { url = "https://files.pythonhosted.org/packages/61/e2/917cf4999604e4dfca2bdbe587138a0ae175077b85209d754d0a4c23419b/frida-17.27.5-cp37-abi3-manylinux1_i686.whl", hash = "sha256:38fcfdd862c6f9e47e7ca579c8261d0d95bcb11b96c4418a3a01636fd5884039", size = 31361998, upload-time = "2026-11-23T23:27:19.64Z" },
+    { url = "https://files.pythonhosted.org/packages/42/3b/fe7ab389cb7ac16400d58142c19648f35799121b347ede9ba5c79474f658/frida-17.27.5-cp37-abi3-manylinux1_x86_64.whl", hash = "sha256:1fb0562cae8fa3e9231ba470391caf342b9eab86b37f9d35e69ba65b5837d8f1", size = 52879184, upload-time = "2026-11-23T23:27:22.327Z" },
+    { url = "https://files.pythonhosted.org/packages/33/c6/e513fbcd65edd1c1cf6800be9ac4198592e54af52aa32cf465097cca9d07/frida-17.27.5-cp37-abi3-manylinux2014_aarch64.whl", hash = "sha256:cc90a16460da50f5d953f7869b64e693ca2174bfa5f1ad7e7784ac268be10e86", size = 38554743, upload-time = "2026-11-23T23:27:25.073Z" },
+    { url = "https://files.pythonhosted.org/packages/36/bc/85e44dd2a60cbcc2201fd9bc983aea54572ce0fecef7801df953f161a53b/frida-17.27.5-cp37-abi3-manylinux2014_armv7l.whl", hash = "sha256:335a18d82ca2d54acc9cb229cf593a21accc088be3ee2b10f1b070189a96e8bb", size = 28514699, upload-time = "2026-11-23T23:27:27.434Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/fd/41110084cc914a5d95bcbbbfd88e330f43078d7c559ae7c2f981e0cbcc77/frida-17.27.5-cp37-abi3-manylinux_2_17_aarch64.whl", hash = "sha256:35c9aef18544c0dd8475d0e0c48c9f1c3515b876a4c3deb47e5c4635056f329b", size = 38554745, upload-time = "2026-11-23T23:27:30.123Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/20/916ca0670ed6c29527f5ccd20e05d01414a30585d27eac3cad44ae57cd7b/frida-17.27.5-cp37-abi3-manylinux_2_17_armv7l.whl", hash = "sha256:daf7e437006aa9e4535a5573541504db9160d0cc8b0b656bc93487d3cae8f12b", size = 28514700, upload-time = "2026-11-23T23:27:33.098Z" },
+    { url = "https://files.pythonhosted.org/packages/a9/d2/82e4b0aa6bf22b07f6ace5b551db779eb246f8a60275a2495b666fca41e8/frida-17.27.5-cp37-abi3-manylinux_2_5_i686.whl", hash = "sha256:d042d7a6b3730de306538099e1dfdd03e102a5c475ff95688fe2c32ae5bf9963", size = 31362000, upload-time = "2026-11-23T23:27:35.516Z" },
+    { url = "https://files.pythonhosted.org/packages/60/fb/2258800b38cc5ed97b4bad7e55ab28420238b00f80cce7905206c8594d0d/frida-17.27.5-cp37-abi3-manylinux_2_5_x86_64.whl", hash = "sha256:2e2837579a50018b0d402c06619d7f20d220a7042c1c05d26b456eb83c6b219e", size = 52879185, upload-time = "2026-11-23T23:27:38.195Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/95/bfe7a9d467cf2204d408ec48818e2ecfa53527cf60038c9188cb6c9b6bd0/frida-17.27.5-cp37-abi3-win32.whl", hash = "sha256:e5122dd38f406a21df868f008727110d4427334f5c014ee56b16a7aac16f1702", size = 55025381, upload-time = "2026-11-23T23:27:41.496Z" },
+    { url = "https://files.pythonhosted.org/packages/c6/8c/f74dd2701f2eb49e4320132efc2881a14ec3bb32deed8ebb35d4b7c75763/frida-17.27.5-cp37-abi3-win_amd64.whl", hash = "sha256:d32785d2eab9cf2848817b3e736d0b62204f51291169563c64fa808530c069b0", size = 61327978, upload-time = "2026-11-23T23:27:44.374Z" },
+    { url = "https://files.pythonhosted.org/packages/87/ab/544126eb0bd5403cb5d05db5240c583831f534dcd409f9ccb0b27fa9d87c/frida-17.27.5-cp37-abi3-win_arm64.whl", hash = "sha256:2a28282fbfeef1a7a787dc7b540f66fc396588ae4153e2f17e7661cdc115b684", size = 72825202, upload-time = "2026-11-23T23:27:47.646Z" },
 ]
 
 [[package]]
@@ -1897,6 +1936,10 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+claude-adapt = [
+    { name = "capstone" },
+    { name = "frida" },
+]
 claude-proxy = [
     { name = "mitmproxy" },
 ]
@@ -1928,8 +1971,10 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", marker = "extra == 'guard-probe'", specifier = ">=3.10,<4" },
+    { name = "capstone", marker = "extra == 'claude-adapt'", specifier = ">=5,<6" },
     { name = "cryptography", specifier = ">=43,<46" },
     { name = "defusedxml", specifier = ">=0.7,<1" },
+    { name = "frida", marker = "extra == 'claude-adapt'", specifier = ">=17,<18" },
     { name = "h11", specifier = ">=0.14,<1" },
     { name = "hpack", marker = "extra == 'observe'", specifier = ">=4.1,<5" },
     { name = "httpx", marker = "extra == 'python-protect'", specifier = "==0.28.1" },
@@ -1942,7 +1987,7 @@ requires-dist = [
     { name = "ziglang", marker = "extra == 'native-build'", specifier = "==0.13.0" },
     { name = "zstandard", specifier = ">=0.23,<1" },
 ]
-provides-extras = ["guard-probe", "native-build", "claude-proxy", "observe", "tui", "python-protect"]
+provides-extras = ["guard-probe", "native-build", "claude-adapt", "claude-proxy", "observe", "tui", "python-protect"]
 
 [package.metadata.requires-dev]
 dev = [

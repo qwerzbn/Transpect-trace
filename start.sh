@@ -9,7 +9,7 @@
 #   ./start.sh claude proxy ...  explicit local model proxy route
 set -euo pipefail
 cd "$(dirname "$0")"
-extras=(--extra native-build)
+extras=(--extra native-build --extra claude-adapt)
 case "${1:-}" in
   codex)
     shift
