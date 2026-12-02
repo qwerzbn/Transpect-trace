@@ -530,9 +530,7 @@ def main() -> int:
     parser.add_argument("--evidence-dir", type=Path,
                         help="retain Native audit, encrypted archive and local origin receipt")
     args = parser.parse_args()
-    openssl = shutil.which("openssl")
-    if not openssl:
-        parser.error("openssl is required")
+    openssl = shutil.which("openssl") or ""
     binary = (args.binary or lab.installed_claude()).resolve(strict=True)
     lab.check_binary(lab.load_pin(), binary)
     selected = list(TESTS) if args.test is None else [args.test]

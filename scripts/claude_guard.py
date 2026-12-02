@@ -1,4 +1,4 @@
-"""Resident guard for the exact npm Claude Code 2.1.317 CLI build."""
+"""Resident guard for the npm Claude Code Windows CLI with automatic version adaptation."""
 from __future__ import annotations
 
 import argparse
@@ -66,8 +66,8 @@ def start(background: bool) -> int:
 
     if not background:
         c.windll.kernel32.SetConsoleCtrlHandler(on_console_event, True)
-        print("正在监视 Claude 2.1.317；按 Ctrl+C 主动停止。"
-              " 完整验收前只报告状态，不注入日常会话。", flush=True)
+        print("正在监视 Claude Code CLI（支持新版本自动适配与热切换）；按 Ctrl+C 主动停止。",
+              flush=True)
     try:
         supervisor.run()
     except KeyboardInterrupt:

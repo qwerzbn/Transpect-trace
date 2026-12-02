@@ -684,21 +684,96 @@ send({t: "READY"});
 """
 
 
+def write_self_signed_localhost_cert(
+    cert_path: Path,
+    key_path: Path,
+    *,
+    openssl: str | None = None,
+) -> None:
+    """Write a self-signed 127.0.0.1/localhost TLS cert using openssl or cryptography."""
+    if openssl:
+        cfg = cert_path.parent / "openssl.cnf"
+        cfg.write_text(_CERT_CONFIG, encoding="ascii")
+        openssl_env = {
+            name: value
+            for name, value in os.environ.items()
+            if name.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"}
+        }
+        openssl_env["OPENSSL_CONF"] = str(cfg)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        result = subprocess.run(
+            [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(key_path), "-out", str(cert_path), "-days", "1",
+             "-config", str(cfg), "-extensions", "v3_req"],
+            capture_output=True, text=True, env=openssl_env, creationflags=flags,
+        )
+        if result.returncode == 0:
+            return
+    from datetime import timedelta, timezone
+    import ipaddress
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(timezone.utc)
+    pub = private_key.public_key()
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(pub)
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=2))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")), x509.DNSName("localhost")]
+            ),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=True,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+            critical=False,
+        )
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(pub), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(pub), critical=False)
+        .sign(private_key, hashes.SHA256())
+    )
+    key_path.write_bytes(
+        private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+
+
 class _MinimalLocalTlsOrigin:
     """Minimal non-forwarding local HTTPS sink for Tier 3 dynamic discovery."""
 
-    def __init__(self, directory: Path, openssl: str):
+    def __init__(self, directory: Path, openssl: str = ""):
         cert = directory / "origin.pem"
         key = directory / "origin.key"
-        cfg = directory / "openssl.cnf"
-        cfg.write_text(_CERT_CONFIG, encoding="utf-8")
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.run(
-            [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-             "-keyout", str(key), "-out", str(cert), "-days", "1",
-             "-config", str(cfg), "-extensions", "v3_req"],
-            check=True, capture_output=True, creationflags=flags,
-        )
+        write_self_signed_localhost_cert(cert, key, openssl=openssl or None)
         self.cert = cert
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(str(cert), str(key))
@@ -791,9 +866,7 @@ def _locate_tier3_dynamic(target: Path, funcs: Sequence[tuple[int, int]],
         import frida
     except ImportError:
         return []
-    openssl = shutil.which("openssl")
-    if not openssl:
-        return []
+    openssl = shutil.which("openssl") or ""
     log("[Claude adapt] Tier 3: 运行本地隔离 WSASend 栈回溯定位写函数…")
     with tempfile.TemporaryDirectory(prefix="ttrace-cc-t3-") as temp:
         directory = Path(temp)

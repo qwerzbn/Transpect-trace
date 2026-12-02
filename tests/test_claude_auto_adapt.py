@@ -418,3 +418,14 @@ def test_pure_static_boringssl_locator_on_synthetic_pe(tmp_path: Path):
     assert int(hooks["err_put_error"]["rva"], 16) == err_rva
     assert int(hooks["tls_seal_record"]["rva"], 16) == seal_rva
     assert int(hooks["ssl_free"]["rva"], 16) == free_rva
+
+
+def test_write_self_signed_localhost_cert_without_openssl(tmp_path: Path):
+    import ssl
+
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    adapt.write_self_signed_localhost_cert(cert, key, openssl=None)
+    assert cert.is_file() and key.is_file()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(cert), str(key))

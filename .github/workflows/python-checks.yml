@@ -18,7 +18,7 @@ jobs:
         with:
           version: "0.12.18"
       - name: Install locked development dependencies
-        run: uv sync --locked --dev --extra observe --extra tui --extra python-protect --extra guard-probe --extra claude-proxy
+        run: uv sync --locked --dev --extra observe --extra tui --extra python-protect --extra guard-probe --extra claude-proxy --extra native-build --extra claude-adapt
       - name: Check dependency lock and environment
         run: |
           uv lock --check
@@ -34,7 +34,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git diff --check
       - name: Run unit and protocol regressions
-        run: uv run --no-sync pytest
+        run: uv run --no-sync python -m pytest
       - name: Build Python wheel only
         run: uv build --wheel --out-dir build/ci-wheel
       - name: Check wheel contents

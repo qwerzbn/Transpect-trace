@@ -27,9 +27,7 @@ def main() -> int:
     parser.add_argument("--scenario", choices=("text", "read"), default="text",
                         help="script the first reply as text or a Read tool call")
     args = parser.parse_args()
-    openssl = shutil.which("openssl")
-    if not openssl:
-        parser.error("openssl executable is required")
+    openssl = shutil.which("openssl") or ""
     directory = ROOT / "runs" / "tui-origin" / datetime.now().strftime("%Y%m%d-%H%M%S")
     directory.mkdir(parents=True, exist_ok=False)
     if args.scenario == "read":

@@ -78,20 +78,11 @@ class LocalTlsOrigin:
     """Record decrypted bytes, including a partial request, without forwarding."""
 
     def __init__(self, directory: Path, openssl: str, auth: str, marker: str):
-        config = directory / "openssl.cnf"
+        from transpect_trace.guard.claude_adapt import write_self_signed_localhost_cert
+
         cert = directory / "cert.pem"
         key = directory / "key.pem"
-        config.write_text(CERT_CONFIG, encoding="ascii")
-        command = [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                   "-keyout", str(key), "-out", str(cert), "-days", "1",
-                   "-config", str(config)]
-        openssl_env = {name: value for name, value in os.environ.items()
-                       if name.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"}}
-        openssl_env["OPENSSL_CONF"] = str(config)
-        result = subprocess.run(command, capture_output=True, text=True,
-                                env=openssl_env)
-        if result.returncode:
-            raise RuntimeError(f"openssl certificate generation failed: {result.stderr[-400:]}")
+        write_self_signed_localhost_cert(cert, key, openssl=openssl or None)
         self.cert = cert
         self.auth = auth
         self.marker = marker.encode("utf-8")
@@ -321,9 +312,7 @@ def main() -> int:
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("the native guard and encrypted archive require Windows")
-    openssl = shutil.which("openssl")
-    if not openssl:
-        parser.error("openssl is required for the isolated HTTPS certificate")
+    openssl = shutil.which("openssl") or ""
     binary = (args.binary or lab.installed_claude()).resolve(strict=True)
     lab.check_binary(lab.load_pin(), binary)
     selected = [case for case in CASES if not args.case or case.name in args.case]

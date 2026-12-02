@@ -31,6 +31,7 @@
     "kind": {
       "enum": [
         "model.request",
+        "network.egress",
         "tool.exec",
         "native.initialize",
         "native.ready",
@@ -43,6 +44,8 @@
       "enum": [
         "http",
         "wss",
+        "tcp",
+        "udp",
         "process",
         "control"
       ],

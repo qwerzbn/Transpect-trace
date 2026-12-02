@@ -128,9 +128,7 @@ def main() -> int:
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("the native guard and encrypted archive require Windows")
-    openssl = shutil.which("openssl")
-    if not openssl:
-        parser.error("openssl is required for the isolated HTTPS certificate")
+    openssl = shutil.which("openssl") or ""
     binary = (args.binary or lab.installed_claude()).resolve(strict=True)
     lab.check_binary(lab.load_pin(), binary)
     selected = [c for c in CASES if not args.case or c.name in args.case]
