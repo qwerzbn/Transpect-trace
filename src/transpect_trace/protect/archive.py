@@ -60,6 +60,41 @@ def _key_identity(directory: Path) -> _Identity:
     return _identity(info)
 
 
+def _pending_write_check(directory: Path) -> Callable[[], bool]:
+    """Look up pending writes independently of directory timestamp granularity."""
+    if os.name != "nt":
+        # Portable fallback for synthetic archives without Windows DPAPI.
+        def pending() -> bool:
+            with os.scandir(directory) as entries:
+                return any(_PENDING.fullmatch(entry.name) for entry in entries)
+        return pending
+
+    # Filter by the leading dot and temporary suffix in the filesystem. Avoid
+    # transferring every encrypted record into Python for every deletion.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    find = kernel.FindFirstFileW
+    find.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.WIN32_FIND_DATAW)]
+    find.restype = wintypes.HANDLE
+    close = kernel.FindClose
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    pattern = str(directory / ".*.tmp")
+
+    def pending_windows() -> bool:
+        data = wintypes.WIN32_FIND_DATAW()
+        handle = find(pattern, ctypes.byref(data))
+        if handle == wintypes.HANDLE(-1).value:
+            error = ctypes.get_last_error()
+            if error == 2:  # ERROR_FILE_NOT_FOUND. Other lookup failures are unsafe.
+                return False
+            raise ctypes.WinError(error)
+        if not close(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return True
+
+    return pending_windows
+
+
 def _supervisor_fields(pairs: list[tuple[str, object]]) -> dict:
     """An ambiguous run or stop marker cannot prove a generation inactive."""
     fields = {}
@@ -384,6 +419,7 @@ class EncryptedRequestArchive:
         if directory != plan.directory or self.retention != plan.retention:
             raise ValueError("archive retention plan does not match target")
         folder_id = plan.folder_id
+        has_pending_write = _pending_write_check(directory)
 
         def check_directory() -> None:
             if check_scope is not None:
@@ -394,8 +430,6 @@ class EncryptedRequestArchive:
                 raise ValueError("archive changed or became active")
 
         check_directory()
-        if any(_PENDING.fullmatch(path.name) for path in directory.iterdir()):
-            raise ValueError("archive write in progress")
         for record_id, expected in plan.expired:
             if not _RECORD.fullmatch(f"{record_id}.enc"):
                 raise ValueError("unexpected archive record filename")
@@ -406,6 +440,9 @@ class EncryptedRequestArchive:
             check_directory()
             if _identity(archive_entry(path)) != expected:
                 raise ValueError("archive record changed during deletion")
+            # Consecutive updates on Windows can share a directory timestamp.
+            if has_pending_write():
+                raise ValueError("archive write in progress")
             path.unlink()
             try:
                 # Capture our own directory change immediately. Changes during

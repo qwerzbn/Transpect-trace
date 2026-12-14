@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 
 import pytest
@@ -158,9 +159,18 @@ def test_untrusted_supervisor_state_never_authorizes_pruning(tmp_path, fault):
     assert candidate.exists()
 
 
-def test_write_starting_between_removals_stops_the_remaining_plan(tmp_path):
+@pytest.mark.parametrize("fixed_directory_time", [False, True])
+def test_write_starting_between_removals_stops_the_remaining_plan(tmp_path, monkeypatch, fixed_directory_time):
     archive = EncryptedRequestArchive(tmp_path / "encrypted-archive")
     candidates = [_record(archive) for _ in range(2)]
+    if fixed_directory_time:
+        original = storage._identity
+
+        def same_tick(info):
+            identity = original(info)
+            return (*identity[:2], 0, 0, 0) if stat.S_ISDIR(info.st_mode) else identity
+
+        monkeypatch.setattr(storage, "_identity", same_tick)
     plan = archive.plan_retention(now=NOW)
     pending = archive.directory / ("." + "a" * 32 + ".tmp")
     removed = []
@@ -173,6 +183,20 @@ def test_write_starting_between_removals_stops_the_remaining_plan(tmp_path):
         archive.apply_retention(plan, on_removed=on_removed)
     assert len(removed) == 1 and sum(file.exists() for file in candidates) == 1
     assert pending.read_bytes() == b"new synthetic write"
+
+
+def test_pending_lookup_failure_preserves_the_candidate(tmp_path, monkeypatch):
+    archive = EncryptedRequestArchive(tmp_path / "encrypted-archive")
+    candidate = _record(archive)
+    plan = archive.plan_retention(now=NOW)
+
+    def unavailable():
+        raise PermissionError("cannot establish inactivity")
+
+    monkeypatch.setattr(storage, "_pending_write_check", lambda _: unavailable)
+    with pytest.raises(PermissionError):
+        archive.apply_retention(plan)
+    assert candidate.exists()
 
 
 def test_apply_does_not_enumerate_all_records_for_every_removal(tmp_path, monkeypatch):
