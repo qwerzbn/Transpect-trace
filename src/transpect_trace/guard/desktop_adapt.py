@@ -29,8 +29,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from typing import Callable, Sequence
 
+from .atomic_json import write_json as _atomic_write_json
 from .claude_adapt import (
     PeInfo,
     mask_signature,
@@ -44,8 +46,15 @@ from .claude_adapt import (
 
 
 DESKTOP_AUTO_ADAPT_SCHEMA = "transpect.desktop-guard.auto-adapted/1.0"
-DESKTOP_AUTO_ADAPT_SUITE_VERSION = "desktop-auto-adapt/1"
+DESKTOP_AUTO_ADAPT_SUITE_VERSION = "desktop-auto-adapt/2"
 VERIFY_TRANSPORTS = ("http", "wss")
+_LAB_SCHEMA = "transpect.desktop-guard-production-lab/1.0"
+_PHASES = (
+    ("attach_deny", False), ("attach_allow", True), ("stopped_pass", True),
+    ("reconnect_deny", False), ("reconnect_allow", True),
+    ("lost_deny_benign", False), ("recover_allow", True),
+)
+_MODES = {"attach": "已注入", "reconnect": "已重连", "recover": "已重连"}
 
 _LEA_RIP_RE = re.compile(rb"[\x48-\x4f]\x8d[\x05\x0d\x15\x1d\x25\x2d\x35\x3d]....", re.DOTALL)
 _INVALID_PROMPT_TAIL_IMM = 0x74706D6F72705F64  # "d_prompt" in little-endian
@@ -253,6 +262,123 @@ def _extract_http_drop_and_tag(
     candidates.sort(key=lambda item: item[0])
     _, drop_rva, tag = candidates[0]
     return drop_rva, tag
+
+
+def _extract_http_body_offsets(
+    text_bytes: bytes, text_rva: int, pe: PeInfo, func_map: dict[int, int], http_rva: int,
+) -> tuple[int, int] | None:
+    """Prove the HTTP body's slice layout from its Bytes vtable call and zstd read.
+
+    Track only addresses derived from the incoming R9 body and 64-bit fields
+    loaded from it. At joins, disagreeing register values become unknown. A
+    Bytes materialization call supplies owner address in RDX and ptr/len in
+    R8/R9; the compression branch independently loads that same 16-byte slice.
+    Unknown or conflicting layouts must not inherit the old pin's offsets.
+    """
+    from capstone import x86 as x
+
+    insns = _disasm_function(text_bytes, text_rva, pe, func_map, http_rva)
+    if not insns:
+        return None
+    positions = {ins.address: i for i, ins in enumerate(insns)}
+    aliases = {name: full for full, names in (
+        ("rax", ("rax", "eax", "ax", "al", "ah")),
+        ("rbx", ("rbx", "ebx", "bx", "bl", "bh")),
+        ("rcx", ("rcx", "ecx", "cx", "cl", "ch")),
+        ("rdx", ("rdx", "edx", "dx", "dl", "dh")),
+        ("rsi", ("rsi", "esi", "si", "sil")),
+        ("rdi", ("rdi", "edi", "di", "dil")),
+        ("rbp", ("rbp", "ebp", "bp", "bpl")),
+        ("rsp", ("rsp", "esp", "sp", "spl")),
+        *((f"r{i}", (f"r{i}", f"r{i}d", f"r{i}w", f"r{i}b")) for i in range(8, 16)),
+    ) for name in names}
+
+    def reg(ins, number):
+        return aliases.get(ins.reg_name(number))
+
+    def body_address(ins, operand, state):
+        if operand.type != x.X86_OP_MEM or operand.mem.index:
+            return None
+        value = state.get(reg(ins, operand.mem.base))
+        return value[1] + operand.mem.disp if value and value[0] == "body" else None
+
+    incoming: dict[int, dict] = {0: {"r9": ("body", 0)}}
+    work = [0]
+    steps = 0
+    while work:
+        steps += 1
+        if steps > len(insns) * 32:
+            return None
+        index = work.pop()
+        ins = insns[index]
+        before = incoming[index]
+        after = dict(before)
+        ops = ins.operands
+        for written in ins.regs_access()[1]:
+            after.pop(reg(ins, written), None)
+        if len(ops) == 2 and ops[0].type == x.X86_OP_REG and ops[0].size == 8:
+            destination, source = reg(ins, ops[0].reg), ops[1]
+            value = None
+            offset = body_address(ins, source, before)
+            if ins.mnemonic == "mov":
+                if source.type == x.X86_OP_REG:
+                    value = before.get(reg(ins, source.reg))
+                elif source.size == 8 and offset is not None:
+                    value = ("field", offset)
+            elif ins.mnemonic == "lea" and offset is not None:
+                value = ("body", offset)
+            elif ins.mnemonic in ("add", "sub") and source.type == x.X86_OP_IMM:
+                old = before.get(destination)
+                if old and old[0] == "body":
+                    value = ("body", old[1] + source.imm * (1 if ins.mnemonic == "add" else -1))
+            if destination and value is not None:
+                after[destination] = value
+        if ins.mnemonic == "call":
+            for name in ("rax", "rcx", "rdx", "r8", "r9", "r10", "r11"):
+                after.pop(name, None)
+        successors = []
+        if ins.mnemonic.startswith("j"):
+            if ops and ops[0].type == x.X86_OP_IMM and ops[0].imm in positions:
+                successors.append(positions[ops[0].imm])
+            if ins.mnemonic != "jmp" and index + 1 < len(insns):
+                successors.append(index + 1)
+        elif not ins.mnemonic.startswith("ret") and index + 1 < len(insns):
+            successors.append(index + 1)
+        for successor in successors:
+            previous = incoming.get(successor)
+            merged = (dict(after) if previous is None else
+                      {key: value for key, value in previous.items() if after.get(key) == value})
+            if previous is None or merged != previous:
+                incoming[successor] = merged
+                work.append(successor)
+
+    layouts, slices = set(), set()
+    for index, state in incoming.items():
+        ins = insns[index]
+        ops = ins.operands
+        if (ins.mnemonic in ("movups", "movaps", "movdqu", "movdqa")
+                and len(ops) == 2 and ops[1].size == 16):
+            offset = body_address(ins, ops[1], state)
+            if offset is not None:
+                slices.add((offset, offset + 8))
+        if not (ins.mnemonic == "call" and ops and ops[0].type == x.X86_OP_MEM
+                and not ops[0].mem.index and ops[0].mem.disp == 0):
+            continue
+        vtable = state.get(reg(ins, ops[0].mem.base))
+        pointer, length, owner = (state.get(name) for name in ("r8", "r9", "rdx"))
+        if not (vtable and vtable[0] == "field" and pointer and length and owner):
+            continue
+        offset = vtable[1] + 8
+        if (pointer == ("field", offset) and length == ("field", offset + 8)
+                and owner == ("body", offset + 16)):
+            layouts.add((offset, offset + 8))
+    if len(layouts) != 1:
+        return None
+    pointer, length = next(iter(layouts))
+    if not (8 <= pointer < length <= 256 and pointer % 8 == 0
+            and (pointer, length) in slices):
+        return None
+    return pointer, length
 
 
 def _extract_wss_success_tag(
@@ -575,6 +701,14 @@ def locate_desktop_candidates(
         return []
     drop_rva, http_denied_tag = http_res
 
+    body_offsets = _extract_http_body_offsets(
+        text_bytes, text_sec.virtual_address, pe, func_map, http_rva,
+    )
+    if body_offsets is None:
+        log("[Codex adapt] 无法唯一验证 HTTP body 指针/长度布局")
+        return []
+    http_body_ptr_offset, http_body_len_offset = body_offsets
+
     wss_res = _extract_wss_success_tag(
         text_bytes, text_sec.virtual_address, pe, func_map,
         rdata_bytes, rdata_sec.virtual_address, wss_rva,
@@ -602,6 +736,8 @@ def locate_desktop_candidates(
     for build_tag in build_tags:
         abi = {
             "http_denied_tag": http_denied_tag,
+            "http_body_ptr_offset": http_body_ptr_offset,
+            "http_body_len_offset": http_body_len_offset,
             "wss_success_tag": wss_success_tag,
             "wss_denied_tag": denied_tag,
             "api_error_denied_tag": denied_tag,
@@ -622,10 +758,68 @@ def locate_desktop_candidates(
 # Real-DLL isolated 7-phase HTTP + WSS zero-egress self-verification
 # --------------------------------------------------------------------------
 
+def _valid_report(report: dict, transport: str, dll_name: str) -> bool:
+    """Recompute the required assertions, including the order of lifecycle events."""
+    if (not isinstance(report, dict) or not isinstance(dll_name, str) or not dll_name
+            or set(report) != {"schema", "transport", "dll", "synthetic_only", "local_origin_only",
+                               "modes", "phases", "same_pid_alive_throughout", "errors", "validated",
+                               "denial_count", "nonretry_bounded"}
+            or report.get("schema") != _LAB_SCHEMA
+            or report.get("transport") != transport or report.get("dll") != dll_name
+            or report.get("synthetic_only") is not True or report.get("local_origin_only") is not True
+            or report.get("validated") is not True or report.get("same_pid_alive_throughout") is not True
+            or report.get("modes") != _MODES or report.get("errors") != []
+            or report.get("nonretry_bounded") is not True
+            or type(report.get("denial_count")) is not int or not 2 <= report["denial_count"] <= 4):
+        return False
+    phases = report.get("phases")
+    if not isinstance(phases, list) or len(phases) != len(_PHASES):
+        return False
+    for phase, (name, should_reach) in zip(phases, _PHASES):
+        if (not isinstance(phase, dict)
+                or set(phase) != {"phase", "expect_reach_origin", "origin_target_requests",
+                                  "turn_status", "ok"}
+                or phase["phase"] != name or phase["ok"] is not True
+                or phase["expect_reach_origin"] is not should_reach):
+            return False
+        count = phase["origin_target_requests"]
+        if type(count) is not int or count < 0 or (count > 0) != should_reach:
+            return False
+        # The lab emits None for a timeout. A missing turn with no origin
+        # requests must never count as a successful denial.
+        if phase["turn_status"] != ("completed" if should_reach else "failed"):
+            return False
+    return True
+
+
+def _lab_summary(report: dict, transport: str, binary: Path) -> dict:
+    """Retain only structured evidence. Never persist controller output or local paths."""
+    if not isinstance(report, dict) or report.get("backend") != str(binary.resolve()):
+        return {}
+    logs = report.get("controller_log")
+    if not isinstance(logs, list) or not all(isinstance(line, str) for line in logs):
+        return {}
+    denials = [match.groups() for line in logs
+               if (match := re.match(r"^\[Codex (\d+)\] 拒绝  (\S+)", line))]
+    if len(set(denials)) != 1 or denials[0][1] != transport:
+        return {}
+    summary = {key: value for key, value in report.items() if key not in ("backend", "controller_log")}
+    if "denial_count" in report or "nonretry_bounded" in report:
+        return {}
+    summary.update(denial_count=len(denials), nonretry_bounded=2 <= len(denials) <= 4)
+    return summary if _valid_report(summary, transport, summary.get("dll")) else {}
+
+
+def _reports_valid(reports: dict, dll: str) -> bool:
+    return (isinstance(reports, dict) and set(reports) == set(VERIFY_TRANSPORTS)
+            and all(_valid_report(reports[t], t, dll) for t in VERIFY_TRANSPORTS))
+
+
 def _run_production_lab(
     binary: Path, pin_path: Path, out_dir: Path, *, root: Path,
     timeout_s: float = 180.0,
 ) -> dict:
+    from . import desktop_service as svc
     script = root / "scripts" / "probe_desktop_guard_production_lab.py"
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
@@ -633,7 +827,10 @@ def _run_production_lab(
     last_error = ""
     for attempt in range(2):
         run_out = out_dir / f"attempt-{attempt}"
-        run_out.mkdir(parents=True, exist_ok=True)
+        try:
+            run_out.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            return {"passed": False, "error": "existing output directory", "reports": {}}
         attempt_cmd = [
             sys.executable, str(script),
             "--backend", str(binary),
@@ -650,37 +847,28 @@ def _run_production_lab(
             return {"passed": False, "error": "timeout", "reports": {}}
         elapsed = round(time.monotonic() - began, 2)
         reports = {}
-        all_ok = proc.returncode == 0
+        all_ok = type(proc.returncode) is int and proc.returncode == 0
         for transport in VERIFY_TRANSPORTS:
             report_path = run_out / transport / "report.json"
-            if not report_path.is_file():
+            if not report_path.is_file() or report_path.is_symlink():
                 all_ok = False
                 continue
-            row = json.loads(report_path.read_text(encoding="utf-8"))
-            # Confirm non-retry denial: each deny phase (attach_deny, reconnect_deny)
-            # must stay cleanly bounded rather than hitting a multi-retry storm.
-            deny_lines = [line for line in row.get("controller_log", []) if "拒绝" in line]
-            row["nonretry_bounded"] = len(deny_lines) <= 4
+            try:
+                row = _lab_summary(svc.read_evidence_json(report_path.read_bytes()), transport, binary)
+            except (OSError, ValueError, RecursionError):
+                row = {}
             reports[transport] = row
-            if not (row.get("validated") and row.get("nonretry_bounded")):
+            if not row:
                 all_ok = False
         if all_ok and set(reports) == set(VERIFY_TRANSPORTS):
             return {"passed": True, "elapsed_s": elapsed, "reports": reports}
         combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        tail = [line.strip() for line in combined.splitlines() if line.strip()][-8:]
-        last_error = "; ".join(tail)
+        last_error = "probe failed or returned inconsistent evidence"
         if attempt == 0 and any(marker in combined for marker in _TRANSIENT_ERRORS):
             time.sleep(1.0)
             continue
         return {"passed": False, "elapsed_s": elapsed, "error": last_error, "reports": reports}
     return {"passed": False, "error": last_error, "reports": {}}
-
-
-def _atomic_write_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
 
 
 def adapt_desktop_binary(
@@ -714,7 +902,7 @@ def adapt_desktop_binary(
     version = (svc.package_version(package_full_name) if package_full_name
                else f"0.0.0+{sha[:8]}")
 
-    existing_pins = svc.load_pins(svc.PIN_DIR, local_pins_dir)
+    existing_pins = svc.load_pins(svc.PIN_DIR, local_pins_dir, root=root)
     if not force and sha in existing_pins:
         pin = existing_pins[sha]
         dll = svc.ensure_dll(pin, binary, root=root)
@@ -782,61 +970,54 @@ def adapt_desktop_binary(
                                  "error": f"ensure_dll failed: {type(error).__name__}: {error}"})
                 continue
 
+            try:
+                identity = svc.auto_adapt_identity(loaded, root=root)
+            except (OSError, ValueError) as error:
+                attempts.append({"error": f"无法确认验收输入：{type(error).__name__}"})
+                continue
             log(f"[Codex adapt] 已编译专用 DLL {dll.name}，正在运行 HTTP + WSS 双通道 7 阶段隔离自验…")
             lab_result = _run_production_lab(binary, temp_pin, temp_dir / "lab", root=root)
-            stamp_ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-            evidence_path = evidence_dir / f"{sha[:12]}-{stamp_ts}.json"
+            stamp_ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            evidence_path = evidence_dir / f"{sha[:12]}-{stamp_ts}-{uuid.uuid4().hex}.json"
+            reports = lab_result.get("reports", {})
+            try:
+                passed = (lab_result.get("passed") is True and _reports_valid(reports, dll.name)
+                          and dll.name == identity["dll"] and svc.file_sha256(binary) == sha
+                          and svc.normalized_sha256(temp_pin) == loaded["_sha256"]
+                          and svc.auto_adapt_identity(loaded, root=root) == identity)
+            except (OSError, ValueError):
+                passed = False
             evidence_payload = {
-                "schema": DESKTOP_AUTO_ADAPT_SCHEMA,
-                "suite_version": DESKTOP_AUTO_ADAPT_SUITE_VERSION,
-                "binary_sha256": sha,
-                "code_sha256": code_sha,
-                "version": version,
-                "backend_version": backend_version,
-                "dll": dll.name,
-                "dll_sha256": svc.file_sha256(dll),
-                "hooks": candidate.hooks,
-                "abi": candidate.abi,
-                "passed": lab_result["passed"],
+                **identity,
+                "passed": passed,
                 "elapsed_s": lab_result.get("elapsed_s"),
-                "transports": {
-                    t: {
-                        "validated": r.get("validated"),
-                        "same_pid_alive_throughout": r.get("same_pid_alive_throughout"),
-                        "modes": r.get("modes"),
-                        "phases": r.get("phases"),
-                        "nonretry_bounded": r.get("nonretry_bounded"),
-                        "errors": r.get("errors"),
-                    }
-                    for t, r in (lab_result.get("reports") or {}).items()
-                },
+                "transports": reports,
             }
             _atomic_write_json(evidence_path, evidence_payload)
 
-            if not lab_result["passed"]:
-                attempts.append({"abi": candidate.abi, "error": lab_result.get("error", ""),
+            if not passed:
+                error = lab_result.get("error") or "验收证据不完整或与当前候选不符"
+                attempts.append({"abi": candidate.abi, "error": error,
                                  "evidence": str(evidence_path)})
-                log(f"[Codex adapt] 候选未通过隔离自验：{lab_result.get('error', '')[:240]}")
+                log(f"[Codex adapt] 候选未通过隔离自验：{error[:240]}")
                 continue
 
             final_payload = {
                 **raw_pin,
                 "auto_adapted": {
-                    "schema": DESKTOP_AUTO_ADAPT_SCHEMA,
-                    "suite_version": DESKTOP_AUTO_ADAPT_SUITE_VERSION,
+                    **identity,
                     "adapted_at": datetime.now().isoformat(timespec="seconds"),
                     "tier": candidate.tier,
                     "method": candidate.method,
                     "transports": list(VERIFY_TRANSPORTS),
-                    "dll": dll.name,
-                    "dll_sha256": svc.file_sha256(dll),
-                    "sources": svc.native_digest(root),
                     "evidence": evidence_path.name,
                     "evidence_sha256": svc.file_sha256(evidence_path),
-                    "binary_sha256": sha,
                 },
             }
             pin_path = local_pins_dir / f"{version}-{sha[:12]}.json"
+            if not svc.auto_adapted_pin_valid({**final_payload, "_path": pin_path}, root=root):
+                attempts.append({"error": "签章复核未通过", "evidence": str(evidence_path)})
+                continue
             _atomic_write_json(pin_path, final_payload)
             final_pin = {**svc._validate_pin(final_payload, pin_path),
                          "_path": pin_path, "_sha256": svc.normalized_sha256(pin_path)}

@@ -21,6 +21,9 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from _build_support import ROOT  # noqa: E402
@@ -38,27 +41,9 @@ EGRESS_CASES = frozenset(("curl", "powershell", "python", "node", "mcp",
                           "nested_child", "crash_closed"))
 SUITE_VERSION = lab.ACCEPTANCE_SUITE_VERSION
 
-QUICK = [
-    ("scripts/probe_claude_inprocess_lab.py", ["--case", "short_bearer_allow"], {}),
-    ("scripts/probe_claude_inprocess_lab.py", ["--case", "long_key_deny"], {}),
-    ("scripts/probe_claude_pii_scenarios.py", ["--case", "pii_deny"], {}),
-    ("scripts/probe_claude_multiturn.py", ["--test", "anthropic_prefix_allow",
-                                           "--deny-mode", "returnfail"], {}),
-]
-FULL = ([("scripts/probe_claude_inprocess_lab.py", ["--case", name], {})
-         for name in ("short_bearer_allow", "long_bearer_allow", "long_bearer_deny",
-                      "short_key_allow", "long_key_allow", "long_key_deny")]
-        + [("scripts/probe_claude_pii_scenarios.py", ["--case", "pii_deny"], {})]
-        + [("scripts/probe_claude_multiturn.py", ["--test", name,
-                                                  "--deny-mode", "returnfail"], {})
-           for name in ("abi_session", "scenario4_tool_result",
-                        "scenario4_block_continue", "scenario5_base64",
-                        "realistic_benign_allow",
-                        "anthropic_prefix_allow")]
-        + [("scripts/probe_claude_gzip_exact.py", [], {})]
-        + [("-m", ["pytest", "-q", "tests/test_claude_redact.py"], {})]
-        + [("-m", ["pytest", "-q", "tests/test_content_dlp_core.py"], {})]
-        + [("-m", ["pytest", "-q", "tests/test_claude_accept_pin.py"], {})])
+FULL = [(script, list(args), {}) for script, args in lab.ACCEPTANCE_FULL]
+QUICK = [case for case in FULL if case[1] and case[1][1] in (
+    "short_bearer_allow", "long_key_deny", "pii_deny", "anthropic_prefix_allow")]
 
 
 def supervisor_running() -> bool:
@@ -155,67 +140,52 @@ def verify_live_evidence(path: Path, binary_sha256: str,
     return hashlib.sha256(raw).hexdigest(), artifact_hashes
 
 
+def _pytest_evidence(path: Path, test_file: str) -> dict:
+    """An exit code of zero also covers skipped tests, so require completed cases."""
+    root = ET.parse(path).getroot()
+    suites = root.findall("testsuite")
+    if root.tag != "testsuites" or len(suites) != 1:
+        raise ValueError("missing pytest suite")
+    suite = suites[0]
+    tests = suite.findall("testcase")
+    if (not tests or suite.get("tests") != str(len(tests))
+            or any(suite.get(key) != "0" for key in ("skipped", "failures", "errors"))
+            or any(not case.get("name") or any(child.tag in ("skipped", "failure", "error")
+                                               for child in case) for case in tests)):
+        raise ValueError("incomplete pytest file")
+    return {"test_file": test_file, "passed": len(tests), "skipped": 0}
+
+
 def run_case(script: str, args: list[str], extra_env: dict[str, str],
-             env: dict[str, str]) -> dict:
-    started = datetime.datetime.now().isoformat(timespec="seconds")
-    uv = shutil.which("uv")
-    if not uv:
-        return {"script": script, "args": args, "result": "FAIL",
-                "error": "uv executable not found", "started": started}
-    try:
-        proc = subprocess.run(
-            [uv, "run", "--no-sync", "python", script, *args],
-            cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=1800, env=env)
-    except subprocess.TimeoutExpired:
-        return {"script": script, "args": args, "result": "FAIL",
-                "error": "TIMEOUT", "started": started}
+             env: dict[str, str], *, binary: Path | None = None) -> dict:
     result = {"script": script, "args": args, "result": "FAIL",
-              "exit": proc.returncode, "started": started,
-              "stdout_sha256": hashlib.sha256(proc.stdout.encode("utf-8")).hexdigest(),
-              "stderr_sha256": hashlib.sha256(proc.stderr.encode("utf-8")).hexdigest()}
-    if script == "-m":
-        result["result"] = "PASS" if proc.returncode == 0 else "FAIL"
-        result["evidence"] = {"test_file": args[-1], "exit": proc.returncode}
-        return result
-    if script == "scripts/probe_claude_gzip_exact.py":
-        try:
-            parsed = json.loads(proc.stdout.strip().splitlines()[-1])
-            result["result"] = ("PASS" if proc.returncode == 0
-                                and parsed.get("result") == "PASS"
-                                and parsed.get("cases") == 4 else "FAIL")
-            result["evidence"] = {"cases": parsed.get("cases")}
-        except (IndexError, ValueError):
-            pass
-        return result
-    for line in reversed(proc.stdout.strip().splitlines()):
-        try:
-            parsed = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict) and "result" in parsed:
-            valid = (proc.returncode == 0 and parsed["result"] == "PASS"
-                     and ("decision" in parsed or "decisions" in parsed)
-                     and ("upstream_app_bytes" in parsed or "blocked_items" in parsed))
-            if "decision" in parsed and "upstream_app_bytes" in parsed:
-                if parsed["decision"] == "deny":
-                    valid = valid and parsed["upstream_app_bytes"] == 0
-                elif parsed["decision"] == "allow":
-                    valid = valid and parsed["upstream_app_bytes"] > 0
-                    if "upstream_sha256" in parsed:
-                        valid = (valid and parsed.get("upstream_sha256")
-                                 == parsed.get("archive_sha256")
-                                 == parsed.get("audit_sha256"))
-            result["result"] = "PASS" if valid else "FAIL"
-            result["evidence"] = {k: v for k, v in parsed.items()
-                                  if k in ("decision", "case", "test", "decisions",
-                                           "blocked_items", "exit", "body_bytes",
-                                           "upstream_app_bytes", "marker_offset",
-                                           "upstream_sha256", "archive_sha256",
-                                           "audit_sha256", "post_count", "sink_bodies")}
-            break
-    if result["result"] != "PASS":
-        result["error"] = "probe assertion or process exit failed; inspect isolated probe locally"
+              "started": datetime.datetime.now().isoformat(timespec="seconds")}
+    uv = shutil.which("uv")
+    if not uv or extra_env or (script, tuple(args)) not in lab.ACCEPTANCE_FULL:
+        return {**result, "error": "uv executable missing or unknown test case"}
+    try:
+        with tempfile.TemporaryDirectory(prefix="ttrace-accept-") as temp:
+            junit = Path(temp) / "pytest.xml"
+            if script == "-m":
+                extra_args = [f"--junitxml={junit}"]
+                env = {**env, "PYTEST_ADDOPTS": ""}
+            else:
+                extra_args = ["--binary", str(binary)] if binary else []
+            proc = subprocess.run(
+                [uv, "run", "--no-sync", "python", script, *args, *extra_args],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=1800, env=env)
+            result.update(exit=proc.returncode,
+                          stdout_sha256=hashlib.sha256(proc.stdout.encode("utf-8")).hexdigest(),
+                          stderr_sha256=hashlib.sha256(proc.stderr.encode("utf-8")).hexdigest())
+            if type(proc.returncode) is not int or proc.returncode != 0:
+                return result
+            report = (_pytest_evidence(junit, args[-1]) if script == "-m"
+                      else lab.read_report(proc.stdout))
+            result["evidence"] = lab.acceptance_checks(script, args, report)
+            result["result"] = "PASS"
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, RecursionError, ET.ParseError):
+        result["error"] = "probe failed or returned inconsistent evidence"
     return result
 
 
@@ -247,14 +217,16 @@ def main() -> int:
         print(f"FAIL: 二进制与 pin 不符：{error}", file=sys.stderr)
         return 2
     print(f"pin ok: version={pin['claude_code_version']} sha={pin['binary']['sha256'][:12]}…")
+    sources = lab.acceptance_source_hashes(ROOT) if args.deploy else {}
     dll = lab.ensure_dll(pin, binary)
     print(f"dll ok: {dll.name}")
     live_sha256 = None
     live_artifacts = {}
     if args.deploy:
+        dll_hash = lab.common.file_sha256(dll)
         try:
             live_sha256, live_artifacts = verify_live_evidence(
-                args.live_evidence, pin["binary"]["sha256"], lab.common.file_sha256(dll))
+                args.live_evidence, pin["binary"]["sha256"], dll_hash)
         except (OSError, ValueError, TypeError, AttributeError) as error:
             print(f"FAIL: 实机证据未通过核对：{error}", file=sys.stderr)
             return 2
@@ -263,12 +235,13 @@ def main() -> int:
     env.pop("TTRACE_CLAUDE_REDACT", None)
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     evidence = EVIDENCE_DIR / f"{pin['binary']['sha256'][:12]}-"
-    evidence = evidence.with_name(evidence.name + datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".jsonl")
+    evidence = evidence.with_name(evidence.name + datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+                                  + f"-{uuid.uuid4().hex}.jsonl")
     passed, failed = 0, 0
-    with open(evidence, "w", encoding="utf-8") as out:
+    with open(evidence, "x", encoding="utf-8") as out:
         for script, case_args, extra in (FULL if args.suite == "full" else QUICK):
             case_env = {**env, **extra}
-            record = run_case(script, case_args, extra, case_env)
+            record = run_case(script, case_args, extra, case_env, binary=binary)
             record["extra_env"] = sorted(extra)
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
             out.flush()
@@ -299,16 +272,15 @@ def main() -> int:
         if hashlib.sha256(live_copy.read_bytes()).hexdigest() != live_sha256:
             print("FAIL: 实机证据复制后摘要不一致", file=sys.stderr)
             return 2
-        sources = lab.acceptance_source_hashes(ROOT)
         accepted = {
             "schema": "transpect.claude-guard-lab.accepted/2.0",
             "at": datetime.datetime.now().isoformat(timespec="seconds"),
             "suite": args.suite, "suite_version": SUITE_VERSION,
-            "passed": passed, "failed": failed,
+            "passed": passed, "failed": failed, "skipped": 0,
             "evidence": evidence.name,
             "evidence_sha256": hashlib.sha256(evidence.read_bytes()).hexdigest(),
             "dll": dll.name,
-            "dll_sha256": lab.common.file_sha256(dll),
+            "dll_sha256": dll_hash,
             "pin_core_sha256": pin["_sha256"], "sources": sources,
             "live_evidence": args.live_evidence.name,
             "live_evidence_sha256": live_sha256,
@@ -317,10 +289,15 @@ def main() -> int:
         }
         target = lab.pin_directory() / f"{pin['claude_code_version']}.json"
         deployed = {k: v for k, v in pin.items()
-                    if not k.startswith("_") and k != "accepted"}
+                    if not k.startswith("_") and k not in ("accepted", "auto_adapted")}
         deployed["accepted"] = accepted
-        target.write_text(json.dumps(deployed, indent=2, ensure_ascii=False) + "\n",
-                          encoding="utf-8")
+        if (lab.common.file_sha256(binary) != pin["binary"]["sha256"]
+                or lab.load_pin(args.pin)["_sha256"] != pin["_sha256"]
+                or not lab.accepted_pin_valid({**deployed, "_sha256": pin["_sha256"]}, root=ROOT)):
+            print("FAIL: 验收材料不完整或验收期间输入发生变化", file=sys.stderr)
+            return 2
+        from transpect_trace.guard.atomic_json import write_json
+        write_json(target, deployed)
         print(f"deployed (accepted stamped): {target}")
     return 0 if verdict else 1
 

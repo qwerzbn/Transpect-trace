@@ -4,19 +4,28 @@ Windows 上的 Agent 数据防泄漏工具。常驻监视器统一管理 **Codex
 
 ## 快速启动
 
-在 Windows x64 上安装 Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)，拉取 `release` 分支后，在项目根目录的 PowerShell 或命令提示符运行：
+在 Windows x64 上安装 Git 和 [uv](https://docs.astral.sh/uv/getting-started/installation/)，拉取 `release` 分支后，在项目根目录打开 PowerShell。开关按 Windows 用户保存在本机，新电脑或新账户默认启用两个客户端。**若只部署 Claude Code，须先关闭 Codex，再启动统一守护。**
 
 ```powershell
+.\guard-service.bat disable codex
+if ($LASTEXITCODE -ne 0) { throw "未确认 Codex 已关闭，停止部署" }
 .\guard-service.bat
+if ($LASTEXITCODE -ne 0) { throw "守护启动失败" }
+.\guard-service.bat status --json
 ```
 
-首次启动自动按 `uv.lock` 准备完整运行与编译环境（含 `--extra native-build --extra claude-adapt`）。若本机安装的 Claude Code CLI 或 Codex 桌面端版本尚无本地签章，后台守护会自动触发离线定位、编译与零外发隔离自验，全部通过后热切换生效。监视窗独立运行，关闭启动终端后仍可查看状态。Git Bash 可用 `./start.sh`。[监视、状态和主动停止](docs/development/unified-monitor.md)
+需要同时使用两端时，首次运行可直接执行 `.\guard-service.bat`。已有关闭标记会继续生效。只部署 Claude Code 时，先确认 `services.codex.status` 为 `DISABLED`。当前支持的 Claude Code 程序位于 `%APPDATA%\npm\node_modules\@anthropic-ai\claude-code\bin\claude.exe`。其他安装位置可能显示 `OUT_OF_SCOPE`。手动启动 Claude Code 后再次查状态，按实际 PID 核对是否接入。`WATCHING` 仅表示在等待目标进程，`HOOK_READY_LIMITED` 表示覆盖仍有限。
+
+更新已运行的部署时，先暂停发送请求，关闭客户端，执行 `.\guard-service.bat stop` 并确认原守护退出，再更新代码和启动。重复运行 `start` 会保留原进程，不会重新加载新源码。旧验收凭据可能需要重验。
+
+首次启动自动按 `uv.lock` 准备运行与编译环境（含 `--extra native-build --extra claude-adapt`）。守护器只为已启用的客户端自动适配新版本，手动关闭的客户端在重启后仍保持关闭。监视窗独立运行，关闭启动终端后仍可查看状态。Git Bash 可用 `./start.sh`。[监视、状态和主动停止](docs/development/unified-monitor.md)
 
 | 操作 | Windows 命令 |
 |---|---|
 | 启动或连接到已有监视器（含自动适配） | `.\guard-service.bat` |
 | 查看双客户端状态 | `.\guard-service.bat status` |
 | 获取 JSON 状态 | `.\guard-service.bat status --json` |
+| 单独关闭客户端防护，保留其他客户端运行 | `.\guard-service.bat disable codex`（或 `disable claude`） |
 | 打开只读监视窗 | `.\guard-service.bat watch` |
 | 停止统一守护 | `.\guard-service.bat stop` |
 | 手动触发 Claude Code 新版本自动适配 | `.venv\Scripts\python.exe scripts\claude_guard.py adapt` |
@@ -26,11 +35,13 @@ Windows 上的 Agent 数据防泄漏工具。常驻监视器统一管理 **Codex
 
 | 客户端或路径 | 当前实现与已验证范围 | 状态与边界 |
 |---|---|---|
-| **Claude Code CLI**（自动适配 + 双层出站收口） | 纯静态定位 BoringSSL `SSL_write` / `ERR_put_error` / `tls_seal_record` / `SSL_free`（失败时逐级回退 4 级定位）+ `ws2_32` WinSock 双层防线；覆盖 `claude.exe` 自身发出的加密与明文流量（HTTPS / HTTP/2 / WSS、明文 HTTP / WS / 原始 TCP、MCP 非模型接口 URL/正文、DNS QNAME 检测与 UDP/443 QUIC 阻断），10 项零外发自验全部通过后签发本地 pin 并热切换（实机已验 `2.1.317` / `2.1.325` / `2.1.331`） | 仅覆盖 `claude.exe` 进程内出站；外部工具子进程（如 `curl`/`git`）需配合 WFP 出口规则。未配齐 WFP 出口验收时如实显示 `HOOK_READY_LIMITED` |
-| **Codex 桌面端**（自动适配 + Rust ABI 提取） | 支持多级自动重定位（Tier 0 重签名秒级派生 → Tier 1 静态锚点 + CFG 自动定位 4 个 Hook 及提取 5 个 64-bit Rust 枚举 ABI 标签）+ 14 阶段 HTTP/WSS 零外发自验 + 常驻热切换（实机已验至 `26.1120.5083.0` / `codex-cli 0.171.0-alpha.13.2`） | 预置历史配置位于 [版本配置](deploy/desktop-guard/)；新版本经本机自验后签发至 `%LOCALAPPDATA%\TranspectTrace\desktop-guard\pins\` |
+| **Claude Code CLI** | `claude-auto-adapt/3` 要求 BoringSSL 加密前检查与 WinSock 发包检查的双层方案通过全部 10 项隔离自验。兼容单层方案的 9 项自验和固定版的 17 项验收只能证明模型路径。 | 双层检查限于 `claude.exe` 进程内。外部工具（如 `curl`、`git`）的出口还需独立验收，缺少任一项时最高为 `HOOK_READY_LIMITED`。 |
+| **Codex 桌面端** | 支持同代码重签名派生和 Rust ABI 自动适配。`desktop-auto-adapt/2` 要求 HTTP、WSS 各通过 7 个阶段的隔离自验。[预置版本配置](deploy/desktop-guard/) | 目前没有独立的工具出口验收凭据，模型路径接入后最高为 `HOOK_READY_LIMITED`。本地版本配置位于 `%LOCALAPPDATA%\TranspectTrace\desktop-guard\pins\`。 |
 | **Claude 显式代理路线（可选）** | `./start.sh claude proxy ...` 提供显式本地代理路由，可返回自定义 HTTP 策略拒绝文案 | 需按需额外同步 `--extra claude-proxy` |
 
-启动成功说明监视器和守护器已运行；任何版本定位或自验未通过均保持 fail-closed，不会盲目注入。覆盖范围按实际验收的版本、协议和发出请求的进程计算。[Codex 实机验收记录](docs/validation/2026-11-18-codex-compression-and-session.md)
+旧版验收凭据需要重验。定位或自验失败时不切换到新版本，尚未接管的进程仍可能直接发送。请查看每个进程的版本、接入时间和验收状态。[Codex 26.1111.2228.0 历史实机记录](docs/validation/2026-11-18-codex-compression-and-session.md)
+
+`.\guard-service.bat install` 仅在至少启用一个客户端且所有启用端当前均为 `PROTECTED` 时安装登录自启。已关闭端不参与验收，安装也不会重新启用它。
 
 ## 架构与代码位置
 
@@ -52,7 +63,12 @@ uv sync --locked --dev --extra observe --extra tui --extra python-protect --extr
 uv run --no-sync python -m pytest
 uv run --no-sync python scripts/generate_schemas.py --check
 uv run --no-sync python scripts/check_repository.py
+uv run --no-sync python scripts/audit_release.py --working-tree
 uv run --no-sync python scripts/audit_release.py
 ```
 
-原始审计与请求归档留在本机。仓库收录源码、测试、版本配置和验收汇总。[技术方案](docs/project-overview.md) · [内容识别文档](docs/content-recognition-dlp.md) · [开发计划](plan.md)
+发布前先用 `--working-tree` 检查工作区，发现漏列的新增源码。选定待发布文件后，再运行不带参数的审计命令，它只读取 Git 暂存区中的清单和文件。两次审计的文件数不一致时，请核对新增模块是否已纳入暂存区。本机 MCP 配置和工作台辅助脚本不随项目发布。
+
+基础版默认使用规则和指纹。可选的[无模型中文词法检测](docs/development/local-semantic-detection.md#无模型词法路线)需要单独登记和建索引，建议先观察，名称变更但金额相同的材料仍可能误报。原始审计和请求归档保留在本机，过期归档的物理删除需[单独安排维护](docs/development/desktop-archive-retention.md)。
+
+[技术方案](docs/project-overview.md) · [内容识别文档](docs/content-recognition-dlp.md) · [开发计划](plan.md)

@@ -19,7 +19,7 @@ import threading
 from _build_support import ROOT
 
 sys.path.insert(0, str(ROOT / "src"))
-from transpect_trace.guard import desktop_service as svc  # noqa: E402
+from transpect_trace.guard import desktop_service as svc, hub  # noqa: E402
 
 TASK_NAME = "TranspectTrace Desktop Guard"
 LOG_FILE = svc.STATE_DIR / "guard.log"
@@ -37,6 +37,9 @@ def _file_log(message: str) -> None:
 
 def start(background: bool) -> int:
     log = _file_log if background else _console_log
+    if not hub.service_enabled("codex"):
+        log("Codex 防护已手动关闭，未启动。请使用 guard-service.bat enable codex 显式启用。")
+        return 2
     supervisor = svc.Supervisor(log=log)
     done = threading.Event()
 
@@ -70,25 +73,27 @@ def stop() -> int:
 
 
 def status() -> int:
-    state = svc.read_state()
-    running = _supervisor_running()
-    if not state:
-        print("防护未运行过")
+    state = hub.read_json(svc.STATE_DIR / "state.json")
+    service = hub.service_snapshot("codex", state, running=hub.mutex_running(svc.SUPERVISOR_MUTEX),
+                                   enabled=hub.service_enabled("codex"))
+    print(f"Codex 防护   {service['status']}")
+    for key, title in (("coverage", "模型路径"), ("egress", "工具出口")):
+        print(f"{title}   {service[key]['reason']}")
+    if service["status"] in {"OFFLINE", "DISABLED", "STOPPING", "STARTING", "STALE"}:
         return 1
-    print(f"防护：{'运行中' if running else '未运行'}（启动于 {state['started_at']}）")
-    print(f"支持的 Codex 版本：{', '.join(state['supported_versions'])}")
-    if state.get("adapted_versions"):
-        print(f"本地自动适配版本：{', '.join(state['adapted_versions'])}")
-    if state.get("adapting"):
-        print(f"后台自动适配中：{', '.join(state['adapting'])}")
-    print(f"记录目录：{state['run_dir']}")
-    live = [row for row in state["backends"] if row["state"] not in ("EXITED",)]
-    if not live:
-        print("当前没有 Codex 后端")
-    for row in live:
-        counts = f"请求 {row['requests']}，放行 {row['allowed']}，拒绝 {row['denied']}"
-        detail = f"  {row['detail']}" if row["detail"] else ""
-        print(f"  Codex {row['pid']}: {row['state']}  {counts}{detail}")
+    print(f"守护启动于 {state.get('started_at') or '-'}")
+    for key, title in (("supported_versions", "支持的 Codex 版本"),
+                       ("adapted_versions", "本地自动适配版本"), ("adapting", "后台自动适配中")):
+        values = state.get(key)
+        if isinstance(values, list) and values and all(isinstance(item, str) for item in values):
+            print(f"{title}   {', '.join(values)}")
+    print(f"记录目录   {service['run_dir']}")
+    for row in service["processes"]:
+        attachment = f"接入于 {row['attached_at']}" if row["attached"] else "未确认接管"
+        print(f"  Codex {row['pid']}   {row['state']}   版本 {row['version'] or '-'}   {attachment}"
+              f"   请求 {row['requests'] or 0}，放行 {row['allowed'] or 0}，拒绝 {row['denied'] or 0}")
+        if row["detail"]:
+            print(f"    {row['detail']}")
     return 0
 
 
@@ -111,16 +116,6 @@ def adapt(exe: str, force: bool) -> int:
     return 0
 
 
-def _supervisor_running() -> bool:
-    k = svc._kernel()
-    k.OpenMutexW.argtypes = [w.DWORD, w.BOOL, w.LPCWSTR]
-    k.OpenMutexW.restype = w.HANDLE
-    handle = k.OpenMutexW(0x100000, False, svc.SUPERVISOR_MUTEX)
-    if handle:
-        k.CloseHandle(handle)
-    return bool(handle)
-
-
 def build() -> int:
     # Repository pins plus those this machine derived automatically (tier 1).
     pins = svc.load_pins(svc.PIN_DIR, svc.STATE_DIR / "pins")
@@ -139,6 +134,13 @@ def build() -> int:
 
 
 def install() -> int:
+    if not hub.service_enabled("codex"):
+        print("Codex 防护已手动关闭，未安装登录自启。", file=sys.stderr)
+        return 2
+    service = hub.current_service("codex")
+    if service["status"] != "PROTECTED" or not hub.service_enabled("codex"):
+        print(f"Codex 当前为 {service['status']}，未通过完整验收，未安装登录自启。", file=sys.stderr)
+        return 2
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     command = f'"{pythonw}" "{Path(__file__).resolve()}" start --background'
     if len(command) > 261:

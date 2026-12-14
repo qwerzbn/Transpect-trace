@@ -4,7 +4,18 @@ from __future__ import annotations
 from pathlib import Path
 import threading
 
+import pytest
+
 from transpect_trace.guard import claude_service as svc
+from transpect_trace.guard import hub
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    monkeypatch.delenv("TTRACE_PIN", raising=False)
+    monkeypatch.delenv("TTRACE_CLAUDE_LIVE_TEST", raising=False)
+    monkeypatch.setattr(svc, "LOCAL_PIN_DIR", tmp_path / "pins")
+    monkeypatch.setattr(hub, "STATE_DIR", tmp_path / "guard-hub")
 
 
 def _supervisor(tmp_path, monkeypatch, *, coverage=False, boundary=False):
@@ -66,8 +77,22 @@ def test_full_status_requires_both_gates_and_degrades_on_loss(tmp_path, monkeypa
         coverage_check=lambda: (conditions["coverage"], "model coverage"),
         boundary_check=lambda: (conditions["boundary"], "tool boundary"))
     row = svc.ClaudeProcessStatus(42, 7, str(tmp_path / "claude.exe"),
-                                  state="HOOK_READY_LIMITED")
+                                  state="HOOK_READY_LIMITED", version="1.0.0",
+                                  binary_sha256="a" * 64,
+                                  attached_at=supervisor.started.isoformat(timespec="seconds"))
+    supervisor.pin = {"claude_code_version": row.version, "binary": {"sha256": row.binary_sha256},
+                      "auto_adapted": {"capability": "dual_layer"}}
+    supervisor._process_pins[(42, 7)] = supervisor.pin
+    monkeypatch.setattr(svc, "pin_is_verified", lambda _: True)
     supervisor.processes[(42, 7)] = row
+
+    class Controller:
+        controlled_stop = True
+        finished = threading.Event()
+        stop_requested = threading.Event()
+
+    controller = Controller()
+    supervisor.controllers[(42, 7)] = controller
     supervisor._refresh_readiness()
     assert row.state == "HOOK_READY_LIMITED"
     conditions["coverage"] = True
@@ -76,13 +101,6 @@ def test_full_status_requires_both_gates_and_degrades_on_loss(tmp_path, monkeypa
     conditions["boundary"] = True
     supervisor._refresh_readiness()
     assert row.state == "PROTECTED"
-    class Controller:
-        controlled_stop = True
-        finished = threading.Event()
-        stop_requested = threading.Event()
-
-    controller = Controller()
-    supervisor.controllers[(42, 7)] = controller
     conditions["boundary"] = False
     supervisor._refresh_readiness()
     assert row.state == "HOOK_READY_LIMITED"
@@ -122,3 +140,18 @@ def test_accepted_generation_starts_one_controller(tmp_path, monkeypatch):
     assert started == [42]
     assert supervisor.processes[(42, 7)].state == "ATTACHING"
     assert supervisor.state()["overall"] == "NOT_READY"
+
+
+def test_disabled_claude_and_limited_snapshot_cannot_install(monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(svc.ROOT / "scripts"))
+    import claude_guard as launcher
+
+    monkeypatch.setattr(svc, "ClaudeSupervisor", lambda **kw: pytest.fail("unexpected launch"))
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected task"))
+    monkeypatch.setattr(hub, "service_enabled", lambda _: False)
+    monkeypatch.setattr(hub, "current_service", lambda _: pytest.fail("queried a disabled service"))
+    assert launcher.start(False) == 2 and launcher.install() == 2
+    monkeypatch.setattr(hub, "service_enabled", lambda _: True)
+    monkeypatch.setattr(hub, "current_service", lambda _: {"status": "HOOK_READY_LIMITED"})
+    assert launcher.install() == 2
+    assert "HOOK_READY_LIMITED" in capsys.readouterr().err

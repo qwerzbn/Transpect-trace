@@ -203,8 +203,8 @@ def main() -> int:
     has_dual = {"ssl_write", "err_put_error", "tls_seal_record"} <= set(pin["hooks"])
     if not has_dual:
         # Legacy single-hook pin does not compile dual-layer hooks.
-        print(json.dumps({"result": "PASS", "mode": "legacy_skipped"}))
-        return 0
+        print(json.dumps({"case": "dual_layer_egress", "result": "SKIP", "mode": "legacy_skipped"}))
+        return 2
 
     c_selftest = _run_c_selftest(pin)
 
@@ -245,11 +245,11 @@ def main() -> int:
         return 1
 
     print(json.dumps({
-        "result": "PASS",
+        "case": "dual_layer_egress", "result": "PASS",
         "mode": "boringssl_winsock_dual_layer",
         "c_selftest": c_selftest,
         "plain_http_allow_posts": len(allow_posts),
-        "plain_http_deny_origin_posts": len(deny_api),
+        "plain_http_deny_origin_posts": sum(r["method"] == "POST" for r in deny_api),
         "mcp_benign_origin_hits": len(mcp_ok_recs),
         "mcp_url_exfil_origin_hits": len(mcp_recs),
     }))

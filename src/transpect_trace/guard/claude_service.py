@@ -22,6 +22,9 @@ from typing import Callable, Mapping, Sequence
 
 from ..protect.claude_policy import create_claude_engine as _engine
 from . import desktop_service as common
+from . import hub
+from .claude_adapt import capability_for_hooks, read_report, required_cases, verified_rows
+from .policy_sources import policy_sources
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -30,13 +33,26 @@ SOURCE = ROOT / "native" / "guard" / "claude_guard.c"
 STATE_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "TranspectTrace" / "claude-guard-lab"
 RESIDENT_STATE_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "TranspectTrace" / "claude-guard"
 LOCAL_PIN_DIR = RESIDENT_STATE_DIR / "pins"
-SUPERVISOR_MUTEX = "Local\\ttrace-claude-guard-supervisor"
-SUPERVISOR_STOP = "Local\\ttrace-claude-guard-supervisor-stop"
+SUPERVISOR_MUTEX = hub.SERVICE_MUTEXES["claude"]
+SUPERVISOR_STOP = hub.SERVICE_STOP_EVENTS["claude"]
 RESIDENT_STATE_SCHEMA = "transpect.claude-guard.state/1.0"
 PIN_SCHEMA = "transpect.claude-guard-lab.pin/1.0"
 BUILD_SCHEMA = "transpect.claude-guard-lab.build/1.0"
-ACCEPTANCE_SUITE_VERSION = "claude-2.1.317-full/4"
-ACCEPTANCE_FULL_CASES = 17
+ACCEPTANCE_SUITE_VERSION = "claude-2.1.317-full/5"
+# One ordered specification for both the fixed-pin runner and resident verifier.
+ACCEPTANCE_FULL = (
+    *(("scripts/probe_claude_inprocess_lab.py", ("--case", name))
+      for name in ("short_bearer_allow", "long_bearer_allow", "long_bearer_deny",
+                   "short_key_allow", "long_key_allow", "long_key_deny")),
+    ("scripts/probe_claude_pii_scenarios.py", ("--case", "pii_deny")),
+    *(("scripts/probe_claude_multiturn.py", ("--test", name, "--deny-mode", "returnfail"))
+      for name in ("abi_session", "scenario4_tool_result", "scenario4_block_continue",
+                   "scenario5_base64", "realistic_benign_allow", "anthropic_prefix_allow")),
+    ("scripts/probe_claude_gzip_exact.py", ()),
+    *(("-m", ("pytest", "-q", f"tests/{name}.py"))
+      for name in ("test_claude_redact", "test_content_dlp_core", "test_claude_accept_pin")),
+)
+ACCEPTANCE_FULL_CASES = len(ACCEPTANCE_FULL)
 MAX_PROMPT_BYTES = 1024 * 1024
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 HOOK_NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
@@ -63,31 +79,34 @@ def load_pin(path: Path | None = None) -> dict:
     if path is None:
         path = Path(os.environ.get("TTRACE_PIN", PIN_FILE))
     path = Path(path)
-    pin = json.loads(path.read_text(encoding="utf-8"))
     try:
+        pin = read_report(path.read_text(encoding="utf-8"))
         binary = pin["binary"]
         hooks = pin["hooks"]
-        has_dual_layer = {"ssl_write", "err_put_error", "tls_seal_record"} <= set(hooks)
+        capability_for_hooks(hooks)
         valid = (pin["schema"] == PIN_SCHEMA
                  and bool(VERSION.fullmatch(pin.get("claude_code_version", "")))
                  and binary["name"] == "claude.exe"
                  and bool(SHA256.fullmatch(binary["sha256"]))
                  and isinstance(hooks, dict) and bool(hooks)
-                 and ("request" in hooks or has_dual_layer))
+                 and not ("accepted" in pin and "auto_adapted" in pin))
         for name, hook in hooks.items():
             prefix = bytes.fromhex(hook["prefix_hex"])
             valid = (valid and bool(HOOK_NAME.fullmatch(name))
                      and int(hook["rva"], 16) > 0 and len(prefix) >= 8)
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
         valid = False
     if not valid:
         raise ValueError(f"invalid Claude lab pin: {path}")
+    return {**pin, "_path": path, "_sha256": _core_hash(pin)}
+
+
+def _core_hash(pin: dict) -> str:
     core = {key: value for key, value in pin.items()
-            if key not in ("accepted", "auto_adapted")}
+            if key not in ("accepted", "auto_adapted", "_path", "_sha256")}
     core_bytes = json.dumps(core, sort_keys=True, ensure_ascii=False,
                             separators=(",", ":")).encode("utf-8")
-    core_sha256 = hashlib.sha256(core_bytes).hexdigest()
-    return {**pin, "_path": path, "_sha256": core_sha256}
+    return hashlib.sha256(core_bytes).hexdigest()
 
 
 def auto_adapt_source_hashes(root: Path = ROOT) -> dict[str, str]:
@@ -95,13 +114,7 @@ def auto_adapt_source_hashes(root: Path = ROOT) -> dict[str, str]:
     root = Path(root)
     paths = [
         *_sources(root),
-        *(root / "src" / "transpect_trace" / folder / name
-          for folder, names in {
-              "guard": ("claude_service.py", "claude_adapt.py", "pipe.py", "policy.py", "wire.py"),
-              "protect": ("claude_policy.py", "codex_hook_gate.py",
-                          "native_collection.py", "redact.py", "claude_wire.py",
-                          "wire_items.py", "content_dlp.py", "archive.py"),
-          }.items() for name in names),
+        *policy_sources(root, "claude"),
         root / "scripts" / "probe_claude_inprocess_lab.py",
         root / "scripts" / "probe_claude_pii_scenarios.py",
         root / "scripts" / "probe_claude_multiturn.py",
@@ -112,54 +125,63 @@ def auto_adapt_source_hashes(root: Path = ROOT) -> dict[str, str]:
             for path in paths}
 
 
+def _artifact(name: object, suffix: str) -> bool:
+    return (isinstance(name, str) and name.endswith(suffix)
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name) is not None)
+
+
+def _dll_path(root: Path, version: str, name: str) -> Path:
+    return root / "build" / "claude-guard-lab" / version / name
+
+
+def verified_dll_matches(pin: dict, dll: Path) -> bool:
+    stamp = pin.get("auto_adapted", pin.get("accepted"))
+    try:
+        return (isinstance(stamp, dict) and _artifact(stamp.get("dll"), ".dll")
+                and stamp["dll"] == dll.name and not dll.is_symlink() and dll.is_file()
+                and common.file_sha256(dll) == stamp.get("dll_sha256"))
+    except OSError:
+        return False
+
+
 def auto_adapted_pin_valid(pin: dict, *, root: Path = ROOT,
                            evidence_dir: Path | None = None) -> bool:
-    """Verify a locally auto-adapted pin and its zero-egress self-verification evidence."""
-    from .claude_adapt import (AUTO_ADAPT_CASE_COUNT, AUTO_ADAPT_SCHEMA,
-                               AUTO_ADAPT_SUITE_VERSION)
+    """Recheck the exact capability, tested artifacts and all individual verdicts."""
+    from .claude_adapt import AUTO_ADAPT_SCHEMA, AUTO_ADAPT_SUITE_VERSION
 
-    stamp = pin.get("auto_adapted")
-    if not isinstance(stamp, dict):
-        return False
-    if (stamp.get("schema") != AUTO_ADAPT_SCHEMA
-            or stamp.get("suite_version") != AUTO_ADAPT_SUITE_VERSION
-            or stamp.get("failed") != 0
-            or stamp.get("passed") != AUTO_ADAPT_CASE_COUNT
-            or stamp.get("binary_sha256") != pin["binary"]["sha256"]
-            or stamp.get("pin_core_sha256") != pin["_sha256"]):
-        return False
-    if stamp.get("sources") != auto_adapt_source_hashes(root):
-        return False
-    evidence_name = stamp.get("evidence")
-    evidence_hash = stamp.get("evidence_sha256")
-    if (not isinstance(evidence_name, str)
-            or Path(evidence_name).name != evidence_name
-            or not isinstance(evidence_hash, str)
-            or not SHA256.fullmatch(evidence_hash)):
-        return False
-    pin_path = pin.get("_path")
-    base_evidence = evidence_dir or (
-        Path(pin_path).parent / "evidence" if pin_path else LOCAL_PIN_DIR / "evidence"
-    )
-    evidence_path = Path(base_evidence) / evidence_name
-    if not evidence_path.is_file() or common.file_sha256(evidence_path) != evidence_hash:
-        return False
     try:
-        rows = [json.loads(line) for line in evidence_path.read_text(encoding="utf-8").splitlines()
-                if line.strip()]
-    except (OSError, ValueError):
+        stamp = pin["auto_adapted"]
+        if not isinstance(stamp, dict) or "accepted" in pin:
+            return False
+        capability = capability_for_hooks(pin["hooks"])
+        names = [name for name, _, _ in required_cases(capability)]
+        if (stamp.get("schema") != AUTO_ADAPT_SCHEMA
+                or stamp.get("suite_version") != AUTO_ADAPT_SUITE_VERSION
+                or stamp.get("capability") != capability or stamp.get("cases") != names
+                or any(type(stamp.get(k)) is not int or stamp[k] != n
+                       for k, n in (("passed", len(names)), ("failed", 0), ("skipped", 0)))
+                or not VERSION.fullmatch(pin["claude_code_version"])
+                or not SHA256.fullmatch(pin["binary"]["sha256"])
+                or stamp.get("binary_sha256") != pin["binary"]["sha256"]
+                or stamp.get("pin_core_sha256") != pin["_sha256"]
+                or pin["_sha256"] != _core_hash(pin)
+                or not _artifact(stamp.get("evidence"), ".jsonl")
+                or not _artifact(stamp.get("dll"), ".dll")):
+            return False
+        base = evidence_dir or (Path(pin["_path"]).parent / "evidence")
+        path = Path(base) / stamp["evidence"]
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 1024 * 1024:
+            return False
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != stamp.get("evidence_sha256"):
+            return False
+        rows = [read_report(line) for line in data.decode("utf-8").splitlines()]
+        dll = _dll_path(root, pin["claude_code_version"], stamp["dll"])
+        identity = {k: stamp[k] for k in ("binary_sha256", "pin_core_sha256", "dll_sha256")}
+        return (verified_rows(rows, capability, identity) and verified_dll_matches(pin, dll)
+                and stamp.get("sources") == auto_adapt_source_hashes(root))
+    except (KeyError, TypeError, ValueError, OSError, AttributeError, RecursionError):
         return False
-    if len(rows) != AUTO_ADAPT_CASE_COUNT or any(row.get("result") != "PASS" for row in rows):
-        return False
-    dll_name = stamp.get("dll")
-    dll_hash = stamp.get("dll_sha256")
-    if (not isinstance(dll_name, str) or Path(dll_name).name != dll_name
-            or not isinstance(dll_hash, str) or not SHA256.fullmatch(dll_hash)):
-        return False
-    dll = Path(root) / "build" / "claude-guard-lab" / pin["claude_code_version"] / dll_name
-    if dll.is_file() and common.file_sha256(dll) != dll_hash:
-        return False
-    return True
 
 
 def pin_is_verified(pin: dict, *, root: Path = ROOT,
@@ -190,58 +212,93 @@ def load_all_pins(*, directory: Path | None = None,
     return pins
 
 
+def acceptance_checks(script: str, args: Sequence[str], report: dict) -> dict:
+    """Reduce a fixed-suite probe to the checks replayed at pin load time."""
+    from .claude_adapt import _probe_checks
+
+    if not isinstance(report, dict) or (script, tuple(args)) not in ACCEPTANCE_FULL:
+        raise ValueError("unknown fixed-pin case")
+    if script == "-m":
+        if (report.get("test_file") != args[-1] or type(report.get("passed")) is not int
+                or report["passed"] < 1 or type(report.get("skipped")) is not int
+                or report["skipped"] != 0):
+            raise ValueError("pytest did not complete the requested file")
+        return {"test_file": args[-1], "passed": report["passed"], "skipped": 0}
+    name = args[1] if args else "gzip_exact"
+    if name in ("realistic_benign_allow", "anthropic_prefix_allow"):
+        # The benign marker has no secrecy requirement. Check the actual POST route.
+        path = "/anthropic/v1/messages" if name == "anthropic_prefix_allow" else "/v1/messages"
+        bodies = report.get("sink_bodies")
+        if (report.get("result") != "PASS" or report.get("test") != name
+                or any(k in report for k in ("skipped", "error", "failed", "stage"))
+                or report.get("mode") == "legacy_skipped" or report.get("decisions") != ["allow"]
+                or type(report.get("post_count")) is not int or report["post_count"] != 1
+                or not isinstance(bodies, list) or len(bodies) != 1 or not isinstance(bodies[0], dict)):
+            raise ValueError("unexpected benign probe result")
+        request = bodies[0].get("request_line")
+        if not isinstance(request, str) or not re.match(rf"POST {path}(?:[? ]|$)", request):
+            raise ValueError("wrong benign probe endpoint")
+        return {"test": name, "result": "PASS", "decisions": ["allow"], "post_count": 1,
+                "sink_bodies": [{"request_line": f"POST {path}"}]}
+    return _probe_checks(name, report)
+
+
 def accepted_pin_valid(pin: dict, *, root: Path = ROOT) -> bool:
-    """An acceptance stamp applies only to its exact pin, sources and DLL."""
-    accepted = pin.get("accepted")
-    if not isinstance(accepted, dict):
-        return False
-    if (accepted.get("schema") != "transpect.claude-guard-lab.accepted/2.0"
-            or accepted.get("suite") != "full"
-            or accepted.get("suite_version") != ACCEPTANCE_SUITE_VERSION
-            or accepted.get("failed") != 0
-            or accepted.get("passed") != ACCEPTANCE_FULL_CASES
-            or accepted.get("binary_sha256") != pin["binary"]["sha256"]
-            or accepted.get("pin_core_sha256") != pin["_sha256"]):
-        return False
-    sources = acceptance_source_hashes(root)
-    if accepted.get("sources") != sources:
-        return False
-    evidence_name = accepted.get("evidence")
-    evidence_hash = accepted.get("evidence_sha256")
-    if (not isinstance(evidence_name, str)
-            or Path(evidence_name).name != evidence_name
-            or not isinstance(evidence_hash, str)
-            or not SHA256.fullmatch(evidence_hash)):
-        return False
-    evidence_path = root / "runs" / "accept" / evidence_name
-    if not evidence_path.is_file() or common.file_sha256(evidence_path) != evidence_hash:
-        return False
+    """Recheck the exact full suite, candidate, policy sources, live artifacts and DLL."""
     try:
-        results = [json.loads(line) for line in evidence_path.read_text(encoding="utf-8").splitlines()]
-    except (OSError, ValueError):
-        return False
-    if len(results) != ACCEPTANCE_FULL_CASES or any(row.get("result") != "PASS" for row in results):
-        return False
-    live_name = accepted.get("live_evidence")
-    live_hash = accepted.get("live_evidence_sha256")
-    if (not isinstance(live_name, str) or Path(live_name).name != live_name
-            or not isinstance(live_hash, str) or not SHA256.fullmatch(live_hash)):
-        return False
-    live_path = root / "runs" / "accept" / live_name
-    if not live_path.is_file() or common.file_sha256(live_path) != live_hash:
-        return False
-    artifacts = accepted.get("live_artifacts")
-    if not isinstance(artifacts, dict) or not artifacts:
-        return False
-    for name, digest in artifacts.items():
-        if (not isinstance(name, str) or Path(name).name != name
-                or not isinstance(digest, str) or not SHA256.fullmatch(digest)):
+        accepted = pin["accepted"]
+        if (not isinstance(accepted, dict) or "auto_adapted" in pin
+                or accepted.get("schema") != "transpect.claude-guard-lab.accepted/2.0"
+                or accepted.get("suite") != "full"
+                or accepted.get("suite_version") != ACCEPTANCE_SUITE_VERSION
+                or any(type(accepted.get(k)) is not int or accepted[k] != n
+                       for k, n in (("passed", ACCEPTANCE_FULL_CASES), ("failed", 0), ("skipped", 0)))
+                or not VERSION.fullmatch(pin["claude_code_version"])
+                or not SHA256.fullmatch(pin["binary"]["sha256"])
+                or accepted.get("binary_sha256") != pin["binary"]["sha256"]
+                or accepted.get("pin_core_sha256") != pin["_sha256"]
+                or pin["_sha256"] != _core_hash(pin)
+                or not _artifact(accepted.get("evidence"), ".jsonl")
+                or not _artifact(accepted.get("dll"), ".dll")):
             return False
-        artifact_path = root / "runs" / "accept" / name
-        if not artifact_path.is_file() or common.file_sha256(artifact_path) != digest:
+        base = root / "runs" / "accept"
+        evidence_path = base / accepted["evidence"]
+        if (evidence_path.is_symlink() or not evidence_path.is_file()
+                or evidence_path.stat().st_size > 1024 * 1024):
             return False
-    dll = root / "build" / "claude-guard-lab" / pin["claude_code_version"] / accepted.get("dll", "")
-    return dll.is_file() and common.file_sha256(dll) == accepted.get("dll_sha256")
+        data = evidence_path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != accepted.get("evidence_sha256"):
+            return False
+        rows = [read_report(line) for line in data.decode("utf-8").splitlines()]
+        if len(rows) != ACCEPTANCE_FULL_CASES:
+            return False
+        for row, (script, args) in zip(rows, ACCEPTANCE_FULL):
+            if (set(row) != {"script", "args", "result", "exit", "started", "stdout_sha256",
+                             "stderr_sha256", "evidence", "extra_env"}
+                    or row["script"] != script or row["args"] != list(args)
+                    or row["result"] != "PASS" or row["extra_env"] != []
+                    or type(row["exit"]) is not int or row["exit"] != 0
+                    or not isinstance(row["started"], str) or not row["started"]
+                    or not SHA256.fullmatch(row["stdout_sha256"])
+                    or not SHA256.fullmatch(row["stderr_sha256"])
+                    or acceptance_checks(script, args, row["evidence"]) != row["evidence"]):
+                return False
+        artifacts = accepted.get("live_artifacts")
+        if not isinstance(artifacts, dict) or not artifacts:
+            return False
+        live = (accepted.get("live_evidence"), accepted.get("live_evidence_sha256"))
+        for name, digest in (live, *artifacts.items()):
+            if (not isinstance(name, str) or ntpath.basename(name) != name
+                    or not isinstance(digest, str) or not SHA256.fullmatch(digest)):
+                return False
+            path = base / name
+            if path.is_symlink() or not path.is_file() or common.file_sha256(path) != digest:
+                return False
+        dll = _dll_path(root, pin["claude_code_version"], accepted["dll"])
+        return (verified_dll_matches(pin, dll)
+                and accepted.get("sources") == acceptance_source_hashes(root))
+    except (KeyError, TypeError, ValueError, OSError, AttributeError, RecursionError):
+        return False
 
 
 def pin_for_binary(sha256: str, directory: Path | None = None,
@@ -298,23 +355,14 @@ def _sources(root: Path) -> list[Path]:
 def acceptance_source_hashes(root: Path = ROOT) -> dict[str, str]:
     """Bind an approval to both the injected DLL and the local policy runtime."""
     paths = [*_sources(root),
-             *(root / "src" / "transpect_trace" / folder / name
-               for folder, names in {
-                   "guard": ("claude_service.py", "pipe.py", "policy.py", "wire.py"),
-                   "protect": ("claude_policy.py", "codex_hook_gate.py",
-                               "native_collection.py", "redact.py", "claude_wire.py",
-                               "wire_items.py", "content_dlp.py", "archive.py"),
-               }.items() for name in names),
+             *policy_sources(root, "claude"),
              root / "scripts" / "accept_pin.py",
              root / "scripts" / "claude_guard.py",
-             root / "scripts" / "probe_claude_multiturn.py",
-             root / "scripts" / "probe_claude_gzip_exact.py",
+             *(root / name for name in dict.fromkeys(
+                 args[-1] if script == "-m" else script for script, args in ACCEPTANCE_FULL)),
              root / "scripts" / "probe_claude_tui_origin.py",
              root / "scripts" / "run_claude_tui_local.py",
              root / "scripts" / "verify_claude_tui_local.py",
-             root / "tests" / "test_claude_redact.py",
-             root / "tests" / "test_claude_accept_pin.py",
-             root / "tests" / "test_content_dlp_core.py",
              root / "scripts" / "prep_dlp_workspace.py",
              root / "pyproject.toml", root / "uv.lock"]
     return {path.relative_to(root).as_posix(): common.normalized_sha256(path)
@@ -536,6 +584,11 @@ class ClaudeProcessStatus:
     tools_denied: int = 0
     last_decision: str = ""
     seen_at: float = field(default_factory=time.time)
+    version: str = ""
+    binary_sha256: str = ""
+    model_verified: bool = False
+    dual_layer_verified: bool = False
+    experimental: bool = False
 
 
 class _Exited(Exception):
@@ -699,6 +752,12 @@ def _is_own_descendant(pid: int, parent_map: Mapping[int, int],
     return False
 
 
+def _dual_verified(pin: dict | None) -> bool:
+    """Only a verified auto suite includes the independent dual-layer probe."""
+    stamp = pin.get("auto_adapted") if pin else None
+    return isinstance(stamp, dict) and stamp.get("capability") == "dual_layer"
+
+
 class ClaudeSupervisor:
     """Watch the npm Claude CLI and auto-adapt unknown versions via isolated self-verification."""
 
@@ -717,6 +776,7 @@ class ClaudeSupervisor:
             if auto_adapt is None else bool(auto_adapt)
         )
         self._uses_default_coverage = coverage_check is None
+        self.experimental = os.environ.get("TTRACE_CLAUDE_LIVE_TEST") == "1"
         allow_attach = os.environ.get("TTRACE_CLAUDE_ALLOW_ATTACH") == "1" or self.auto_adapt
         self.coverage_check = coverage_check or (
             self._default_coverage_check if allow_attach else _not_accepted)
@@ -725,6 +785,10 @@ class ClaudeSupervisor:
         self.target_path: Path | None = None
         self.dll: Path | None = None
         self._dlls: dict[str, Path] = {}
+        self._process_pins: dict[tuple[int, int], dict] = {}
+        self._checked_pin: dict | None = None
+        self._verified_versions: list[str] = []
+        self._installed_sha: str | None = None
         self.stop = threading.Event()
         self.started = datetime.now()
         self.run_dir = self.state_dir / "runs" / self.started.strftime("%Y%m%d-%H%M%S")
@@ -734,7 +798,8 @@ class ClaudeSupervisor:
         self.kernel = common._kernel()
         self.coverage_ready = self.boundary_ready = False
         self.coverage_reason = self.boundary_reason = "not checked"
-        self._had_full_readiness = False
+        self.dual_layer_ready = False
+        self.dual_layer_reason = "not checked"
         self._adapt_lock = threading.RLock()
         self._adapting: dict[str, threading.Thread] = {}
         self._adapt_failed: dict[str, tuple[float, str]] = {}
@@ -743,6 +808,11 @@ class ClaudeSupervisor:
         with self._adapt_lock:
             active_pin = self.pin
             adapting_now = bool(self._adapting)
+        if active_pin is None or (self._installed_sha is not None
+                                  and active_pin["binary"]["sha256"] != self._installed_sha):
+            return False, "当前安装文件尚无匹配的验收记录"
+        if load_pin(active_pin["_path"]) != active_pin:
+            return False, "验收记录已改变，等待重新核验"
         ready, reason = _model_path_accepted(
             active_pin, local_directory=self.local_pin_dir)
         if not ready and adapting_now:
@@ -781,11 +851,14 @@ class ClaudeSupervisor:
                         log=self.log,
                     )
                     with self._adapt_lock:
-                        if result.success and result.pin is not None:
+                        if (result.success and result.pin is not None
+                                and result.pin["binary"]["sha256"] == sha
+                                and pin_is_verified(result.pin)
+                                and result.dll_path is not None
+                                and verified_dll_matches(result.pin, result.dll_path)):
                             self.pin = result.pin
-                            if result.dll_path is not None:
-                                self._dlls[sha] = result.dll_path
-                                self.dll = result.dll_path
+                            self._dlls[sha] = result.dll_path
+                            self.dll = result.dll_path
                             self._adapt_failed.pop(sha, None)
                         else:
                             self._adapt_failed[sha] = (
@@ -810,12 +883,19 @@ class ClaudeSupervisor:
 
     def _watch_installed(self) -> None:
         """Proactively pre-adapt ``installed_claude()`` whenever its binary changes."""
+        self._installed_sha = ""
+        self._verified_versions = []
         if not self.target_path or not self.target_path.is_file():
             return
         try:
             sha = self.hashes.sha256(str(self.target_path))
         except OSError:
             return
+        self._installed_sha = sha
+        self._verified_versions = sorted({
+            p["claude_code_version"] for p in load_all_pins(local_directory=self.local_pin_dir)
+            if "auto_adapted" in p and auto_adapted_pin_valid(p)
+        })
         verified = pin_for_binary(sha, local_directory=self.local_pin_dir)
         if verified is not None:
             with self._adapt_lock:
@@ -841,8 +921,13 @@ class ClaudeSupervisor:
             return
         key = (pid, details["creation_filetime"])
         previous = self.processes.get(key)
-        if previous and (previous.state not in ("ATTACH_DISABLED", "ADAPTING") or key in self.controllers):
-            return
+        if previous:
+            recovered = (previous.state == "UNSUPPORTED_VERSION" and self.pin
+                         and previous.binary_sha256 == self.pin["binary"]["sha256"]
+                         and self.coverage_ready)
+            if key in self.controllers or (previous.state not in ("ATTACH_DISABLED", "ADAPTING")
+                                           and not recovered):
+                return
         status = previous or ClaudeProcessStatus(pid, key[1], details["image_path"])
         self.processes[key] = status
         if not _same_path(details["image_path"], self.target_path):
@@ -852,11 +937,13 @@ class ClaudeSupervisor:
         image_path = Path(details["image_path"])
         try:
             sha = self.hashes.sha256(details["image_path"])
+            status.binary_sha256 = sha
+            status.experimental = self.experimental
             pin = pin_for_binary(sha, local_directory=self.local_pin_dir)
             if pin is not None:
                 with self._adapt_lock:
                     self.pin = pin
-                if self._uses_default_coverage and not self.coverage_ready:
+                if self._uses_default_coverage:
                     self._refresh_readiness()
             elif self.pin is not None and sha == self.pin["binary"]["sha256"]:
                 if (self.auto_adapt and self._uses_default_coverage
@@ -877,15 +964,24 @@ class ClaudeSupervisor:
                     status.state, status.detail = "UNSUPPORTED_VERSION", f"自动适配失败：{detail}"
                     return
                 status.state, status.detail = "UNSUPPORTED_VERSION", \
-                    f"SHA-256 {sha[:12]}… 无已验收 pin（fail-closed）"
+                    f"SHA-256 {sha[:12]}… 未验收，未接入，无法确认请求已阻断"
                 return
-            if not self.coverage_ready:
+            status.version = pin["claude_code_version"]
+            verified = pin_is_verified(pin)
+            if not self.coverage_ready or (self._uses_default_coverage and not verified and not self.experimental):
                 status.state = "ATTACH_DISABLED"
                 status.detail = (f"等待模型路径完整验收："
                                  f"模型={self.coverage_reason}")
                 return
             check_binary(pin, image_path)
-            dll = self._dlls.get(sha) or ensure_dll(pin, image_path)
+            dll = self._dlls.get(sha)
+            if dll is None or (verified and not verified_dll_matches(pin, dll)):
+                dll = ensure_dll(pin, image_path)
+            if verified and not verified_dll_matches(pin, dll):
+                raise ValueError("DLL 与验收记录不一致")
+            self._process_pins[key] = pin
+            status.model_verified = verified and not self.experimental
+            status.dual_layer_verified = status.model_verified and _dual_verified(pin)
             self._dlls[sha] = dll
             self.dll = dll
         except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
@@ -902,62 +998,95 @@ class ClaudeSupervisor:
     def _checked(checker: Callable[[], tuple[bool, str]], name: str) -> tuple[bool, str]:
         try:
             ready, reason = checker()
-            return bool(ready), str(reason)
+            return ready is True, str(reason)
         except Exception as error:
             return False, f"{name} check failed: {type(error).__name__}: {error}"
 
     def _refresh_readiness(self):
-        self.coverage_ready, self.coverage_reason = self._checked(self.coverage_check, "coverage")
+        with self._adapt_lock:
+            active = self.pin
+            self.coverage_ready, self.coverage_reason = self._checked(self.coverage_check, "coverage")
+            self._checked_pin = active
         self.boundary_ready, self.boundary_reason = self._checked(self.boundary_check, "egress")
-        full = self.coverage_ready and self.boundary_ready
-        if self._had_full_readiness and not full:
-            # A status downgrade alone would leave the Native lease active.
-            # Release it as a lost controller so further model writes fail
-            # closed. The VM network boundary must independently remain in
-            # force; a missing/tampered WFP rule cannot be repaired by a UI
-            # state transition.
-            for controller in self.controllers.values():
-                if not controller.finished.is_set():
-                    controller.controlled_stop = False
-                    controller.stop_requested.set()
-            self.log("Claude 准入条件失效；已接入 Native 租约转为失联拒绝，"
-                     "虚拟机网络规则需管理员核验")
-        self._had_full_readiness = full
-        for status in self.processes.values():
+        model = (self.coverage_ready and not self.experimental and active is not None
+                 and (self._uses_default_coverage or pin_is_verified(active)))
+        self.dual_layer_ready = model and _dual_verified(active)
+        self.dual_layer_reason = ("本版本双层检查已通过隔离自验" if self.dual_layer_ready
+                                  else "本版本缺少有效的双层验收记录")
+        # A service-wide readiness bit must never promote a different version,
+        # an old process generation, or a controller still waiting for attach.
+        for key, status in self.processes.items():
+            if status.state not in ("HOOK_READY_LIMITED", "PROTECTED"):
+                continue
+            bound = self._process_pins.get(key)
+            previously_verified = status.model_verified
+            status.model_verified = bool(
+                model and not status.experimental and bound and bound == active
+                and key == (status.pid, status.creation_filetime)
+                and status.binary_sha256 == bound["binary"]["sha256"]
+                and status.version == bound["claude_code_version"])
+            status.dual_layer_verified = status.model_verified and self.dual_layer_ready
+            full = (status.dual_layer_verified and self.boundary_ready
+                    and bool(status.attached_at) and status.pid > 0 and status.creation_filetime > 0)
+            controller = self.controllers.get(key)
+            lost = ((previously_verified and not status.model_verified)
+                    or (status.state == "PROTECTED" and not full))
+            if controller and lost and not controller.finished.is_set():
+                # An invalidated lease cannot be restored by a later UI refresh.
+                controller.controlled_stop = False
+                controller.stop_requested.set()
+                self.log(f"[Claude {status.pid}] 准入条件失效，已通知控制器停止并拒绝后续发送")
+            if not controller or controller.finished.is_set() or controller.stop_requested.is_set():
+                full = False
+                status.model_verified = status.dual_layer_verified = False
             if status.state not in ("HOOK_READY_LIMITED", "PROTECTED"):
                 continue
             target = "PROTECTED" if full else "HOOK_READY_LIMITED"
             if status.state != target:
                 status.state = target
                 self.log(f"[Claude {status.pid}] 状态变为 {target}")
-            status.detail = ("模型 Hook 与工具出口均通过验收；只覆盖接入后的请求" if full else
-                             f"完整验收未通过：模型={self.coverage_reason}; 出口={self.boundary_reason}")
+            status.detail = ("模型、双层检查与工具出口均已验收，仅覆盖接入后的请求" if full else
+                             "实验采证模式，尚未正式验收" if status.experimental else
+                             "当前进程的版本或验收记录已失效" if not status.model_verified else
+                             self.dual_layer_reason if not status.dual_layer_verified else
+                             self.boundary_reason if not self.boundary_ready else "等待确认接入时间")
 
     def state(self) -> dict:
-        live = [row for row in self.processes.values() if row.state != "EXITED"]
-        scoped = [row for row in live if row.state != "OUT_OF_SCOPE"]
-        overall = ("READY" if (self.coverage_ready and self.boundary_ready and scoped
-                               and all(row.state == "PROTECTED" for row in scoped))
-                   else "ADAPTING" if any(row.state == "ADAPTING" for row in scoped) or self._adapting
-                   else "WATCHING" if not scoped else "NOT_READY")
-        adapted_versions = sorted({
-            pin["claude_code_version"]
-            for pin in load_all_pins(local_directory=self.local_pin_dir)
-            if "auto_adapted" in pin
-        })
         with self._adapt_lock:
             adapting = sorted(sha[:12] for sha in self._adapting)
+            active = self.pin
+            current = (active is not None and active == self._checked_pin and (
+                self._installed_sha is None or active["binary"]["sha256"] == self._installed_sha))
+        # A worker can finish between the health check and this snapshot. Do
+        # not transfer the last check to a newly selected binary or stamp.
+        rows = [vars(row).copy() for row in self.processes.values()]
+        for row in rows:
+            if row["state"] in ("HOOK_READY_LIMITED", "PROTECTED") and not current:
+                row.update(state="HOOK_READY_LIMITED", model_verified=False,
+                           dual_layer_verified=False, detail="等待核对当前版本的验收记录")
+        scoped = [row for row in rows if row["state"] not in ("EXITED", "OUT_OF_SCOPE")]
+        overall = ("ADAPTING" if adapting or any(row["state"] == "ADAPTING" for row in scoped)
+                   else "WATCHING" if not scoped else
+                   "READY" if all(row["state"] == "PROTECTED" for row in scoped)
+                   and current and self.coverage_ready and self.dual_layer_ready and self.boundary_ready
+                   and not self.experimental else "NOT_READY")
         return {"schema": RESIDENT_STATE_SCHEMA, "supervisor_pid": os.getpid(),
                 "started_at": self.started.isoformat(timespec="seconds"),
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
                 "run_dir": str(self.run_dir), "target_path": str(self.target_path or ""),
-                "target_version": self.pin["claude_code_version"] if self.pin else "unknown",
-                "adapted_versions": adapted_versions,
+                "target_version": active["claude_code_version"] if active and (
+                    self._installed_sha is None or active["binary"]["sha256"] == self._installed_sha
+                ) else "unknown",
+                "adapted_versions": self._verified_versions.copy(),
                 "adapting": adapting,
                 "overall": overall,
-                "coverage": {"ready": self.coverage_ready, "reason": self.coverage_reason},
+                "experimental": self.experimental,
+                "coverage": {"ready": current and self.coverage_ready and not self.experimental,
+                             "reason": self.coverage_reason if current else "等待核对当前版本"},
+                "dual_layer": {"ready": current and self.dual_layer_ready,
+                               "reason": self.dual_layer_reason if current else "等待核对当前版本"},
                 "egress": {"ready": self.boundary_ready, "reason": self.boundary_reason},
-                "processes": [vars(row).copy() for row in self.processes.values()]}
+                "processes": rows}
 
     def _mark_exits(self, current: set[int], current_births: dict[int, int]):
         for (pid, birth), status in self.processes.items():
@@ -966,28 +1095,20 @@ class ClaudeSupervisor:
             if generation_gone and status.state != "EXITED":
                 status.state = "EXITED"
                 status.detail = "进程已退出"
+                self._process_pins.pop((pid, birth), None)
 
-    def run(self):
-        kernel = self.kernel
-        guard = kernel.CreateMutexW(None, True, SUPERVISOR_MUTEX)
-        if not guard:
-            raise RuntimeError("cannot create Claude supervisor mutex")
-        if common.c.get_last_error() == 183:
-            kernel.CloseHandle(guard)
-            raise RuntimeError("Claude 防护已在运行（./start.sh claude status 查看）")
-        stop_event = kernel.CreateEventW(None, True, False, SUPERVISOR_STOP)
-        if not stop_event:
-            kernel.ReleaseMutex(guard)
-            kernel.CloseHandle(guard)
-            raise RuntimeError("cannot create Claude supervisor stop event")
-        kernel.ResetEvent(stop_event)
+    def run(self) -> None:
+        with hub.supervisor_session("claude", self.kernel) as active:
+            self._run_enabled(active)
+
+    def _run_enabled(self, active: Callable[[], bool]) -> None:
         state_file = self.state_dir / "state.json"
         orderly = False
         try:
             self._prepare()
             self.log(f"Claude 防护正在监视 npm CLI（支持自动适配）；记录目录：{self.run_dir}")
             last_write = last_health = last_watch = 0.0
-            while not self.stop.is_set() and kernel.WaitForSingleObject(stop_event, 0) != 0:
+            while not self.stop.is_set() and active():
                 now = time.monotonic()
                 if now - last_watch >= 3:
                     self._watch_installed()
@@ -1018,7 +1139,7 @@ class ClaudeSupervisor:
             orderly = True
         finally:
             for controller in self.controllers.values():
-                controller.controlled_stop = orderly
+                controller.controlled_stop = controller.controlled_stop and orderly
                 controller.stop_requested.set()
             for controller in self.controllers.values():
                 if not controller.finished.wait(5):
@@ -1026,29 +1147,17 @@ class ClaudeSupervisor:
                     orderly = False
             if any(status.state == "FAILED_CLOSED" for status in self.processes.values()):
                 orderly = False
-            try:
-                if self.state_dir.is_dir():
-                    final = self.state()
-                    final["overall"] = "STOPPED" if orderly else "FAILED_CLOSED"
-                    final["stopped_at"] = datetime.now().isoformat(timespec="seconds")
-                    common._write_state(state_file, final)
-                self.log("Claude Native 防护已主动停止" if orderly else
-                         "Claude 驻守服务异常退出；已注入进程保持拒绝")
-            finally:
-                kernel.CloseHandle(stop_event)
-                kernel.ReleaseMutex(guard)
-                kernel.CloseHandle(guard)
+            if self.state_dir.is_dir():
+                final = self.state()
+                final["overall"] = "STOPPED" if orderly else "FAILED_CLOSED"
+                final["stopped_at"] = datetime.now().isoformat(timespec="seconds")
+                common._write_state(state_file, final)
+            self.log("Claude Native 防护已主动停止" if orderly else
+                     "Claude 驻守服务异常退出；已注入进程保持拒绝")
 
 
 def request_claude_stop() -> bool:
-    kernel = common._kernel()
-    event = kernel.OpenEventW(0x0002, False, SUPERVISOR_STOP)
-    if not event:
-        return False
-    try:
-        return bool(kernel.SetEvent(event))
-    finally:
-        kernel.CloseHandle(event)
+    return hub.signal_stop(SUPERVISOR_STOP)
 
 
 def read_claude_state(state_dir: Path = RESIDENT_STATE_DIR) -> dict | None:

@@ -241,7 +241,7 @@ def run_case(case: Case, binary: Path, openssl: str) -> dict:
             state = directory / "state"
             exit_code = lab.run_print(
                 prompt, binary=binary, state_dir=state, child_env=env,
-                child_cwd=directory,
+                child_cwd=directory, child_stdout=subprocess.DEVNULL,
                 child_args=("--tools", "", "--system-prompt-file", str(system)))
             origin.close()  # join workers so a partial POST is recorded too
             records = origin.snapshot()
@@ -295,6 +295,7 @@ def run_case(case: Case, binary: Path, openssl: str) -> dict:
                         or not upstream["auth_matches"]):
                     raise AssertionError("upstream, DLP, or archive summaries differ")
             return {"case": case.name, "exit": exit_code, "decision": row["decision"],
+                    "reason": row.get("reason"),
                     "body_bytes": len(archived), "marker_offset": marker_offset,
                     "audit_sha256": row["request_sha256"], "archive_sha256": digest,
                     "upstream_sha256": post_records[0]["body_sha256"] if post_records else None,

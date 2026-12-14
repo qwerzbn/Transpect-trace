@@ -23,7 +23,9 @@ def _base_pin() -> dict:
     return json.loads((ROOT / "deploy/desktop-guard/26.1103.3517.0.json").read_text("utf-8"))
 
 
-def _build_synthetic_codex_pe(path: Path) -> tuple[Path, dict[str, int]]:
+def _build_synthetic_codex_pe(
+    path: Path, *, body_layouts: tuple[tuple[int, int], ...] = ((8, 16),),
+) -> tuple[Path, dict[str, int]]:
     """Build a synthetic PE32+ image exercising Tier-1 anchor xrefs + Capstone ABI extraction."""
     image_base = 0x140000000
     text_rva, text_raw, text_size = 0x1000, 0x400, 0x2000
@@ -78,6 +80,16 @@ def _build_synthetic_codex_pe(path: Path) -> tuple[Path, dict[str, int]]:
     cur = http_rva + len(buf)
     buf += lea_rip(0x05, cur, str_rvas["zstd"]); cur = http_rva + len(buf)
     buf += lea_rip(0x15, cur, str_rvas["zstd_err"]); cur = http_rva + len(buf)
+    # Real Body clone/slice uses from the old and new backend ABIs. The body
+    # enters in R9; RDI survives the clone call, while R9 becomes the length.
+    buf += bytes.fromhex("4c89cf")  # mov rdi, r9
+    for ptr_offset, len_offset in body_layouts:
+        buf += bytes.fromhex("488b47") + bytes([ptr_offset - 8])  # vtable
+        buf += bytes.fromhex("4c8b47") + bytes([ptr_offset])      # r8 = ptr
+        buf += bytes.fromhex("4c8b4f") + bytes([len_offset])      # r9 = len
+        buf += bytes.fromhex("488d57") + bytes([len_offset + 8]) # rdx = owner
+        buf += bytes.fromhex("ff10")                           # call [rax]
+        buf += bytes.fromhex("0f1047") + bytes([ptr_offset])    # slice witness
     # mov [rsi+8], rax; mov [rsi+0x18], rdx; mov qword ptr [rsi], -1; call drop_headers
     buf += bytes.fromhex("488946084889561848c706ffffffff")
     cur = http_rva + len(buf)
@@ -231,38 +243,209 @@ def test_validate_pin_rejects_invalid_build_tag_and_accepts_u64_tags(tmp_path, b
         svc._validate_pin(bad, tmp_path / "bad.json")
 
 
-def test_auto_adapted_pin_validation_rejects_tampered_evidence_or_stale_sources(tmp_path):
-    local_pins = tmp_path / "pins"
-    ev_dir = local_pins / "evidence"
-    ev_dir.mkdir(parents=True)
-    sha = "a" * 64
-    ev_path = ev_dir / "ev.json"
-    ev_path.write_text(json.dumps({"passed": True, "binary_sha256": sha}), encoding="utf-8")
+def _report(transport, dll):
+    stages = [
+        ("attach_deny", False), ("attach_allow", True), ("stopped_pass", True),
+        ("reconnect_deny", False), ("reconnect_allow", True),
+        ("lost_deny_benign", False), ("recover_allow", True),
+    ]
+    return {
+        "schema": "transpect.desktop-guard-production-lab/1.0",
+        "transport": transport, "dll": dll, "synthetic_only": True, "local_origin_only": True,
+        "modes": {"attach": "已注入", "reconnect": "已重连", "recover": "已重连"},
+        "phases": [{"phase": name, "expect_reach_origin": allowed,
+                    "origin_target_requests": int(allowed),
+                    "turn_status": "completed" if allowed else "failed", "ok": True}
+                   for name, allowed in stages],
+        "same_pid_alive_throughout": True, "errors": [], "validated": True,
+        "denial_count": 2, "nonretry_bounded": True,
+    }
+
+
+def test_evidence_summary_counts_real_decisions_and_discards_logs(tmp_path):
+    binary = tmp_path / "synthetic"
+    summary = _report("http", "fixture.dll")
+    raw = {k: v for k, v in summary.items() if k not in {"denial_count", "nonretry_bounded"}}
+    raw.update(backend=str(binary.resolve()), controller_log=["[Codex 42] 拒绝  http"] * 2)
+    assert da._lab_summary(raw, "http", binary) == summary
+    assert not da._lab_summary(raw, "http", tmp_path / "different")
+    for logs in ([], ["伪造拒绝", "拒绝"], raw["controller_log"] * 3,
+                 ["[Codex 42] 拒绝  wss"] * 2, ["[Codex 42] 拒绝  http", "[Codex 43] 拒绝  http"]):
+        assert not da._lab_summary({**raw, "controller_log": logs}, "http", binary)
+    with pytest.raises(ValueError, match="duplicate"):
+        svc.read_evidence_json(b'{"phases":[{"ok":false,"ok":true}]}')
+
+
+def test_evidence_covers_native_policy_and_probe_sources():
+    hashes = svc.auto_adapt_source_hashes(ROOT)
+    assert {svc.GUARD_SOURCE, "src/transpect_trace/protect/window_cache.py",
+            "src/transpect_trace/protect/semantic_verifier.py",
+            "scripts/probe_desktop_guard_production_lab.py"}.issubset(hashes)
+    assert all(len(value) == 64 for value in hashes.values())
+
+
+@pytest.mark.parametrize("outcome", ["valid", "missing", "duplicate", "bad_exit", "boolean_exit", "stale"])
+def test_evidence_collection_needs_fresh_complete_outputs(tmp_path, monkeypatch, outcome):
+    binary = tmp_path / "inert"
+    if outcome == "stale":
+        (tmp_path / "lab" / "attempt-0").mkdir(parents=True)
+
+    def fake_runner(args, **_kwargs):
+        assert outcome != "stale"
+        out = Path(args[args.index("--output") + 1])
+        for transport in ("http", "wss"):
+            if outcome == "missing" and transport == "wss":
+                continue
+            raw = _report(transport, "fixture.dll")
+            del raw["denial_count"], raw["nonretry_bounded"]
+            raw.update(backend=str(binary.resolve()), controller_log=[f"[Codex 42] 拒绝  {transport}"] * 2)
+            data = json.dumps(raw)
+            if outcome == "duplicate":
+                data = '{"validated":false,' + data[1:]
+            (out / transport).mkdir()
+            (out / transport / "report.json").write_text(data, encoding="utf-8")
+        return SimpleNamespace(returncode=False if outcome == "boolean_exit" else int(outcome == "bad_exit"),
+                               stdout="", stderr="PRIVATE DIAGNOSTIC")
+
+    monkeypatch.setattr(da, "subprocess", SimpleNamespace(run=fake_runner))
+    result = da._run_production_lab(binary, tmp_path / "fixture.json", tmp_path / "lab", root=tmp_path)
+    assert result["passed"] is (outcome == "valid")
+    assert "controller_log" not in json.dumps(result)
+    assert "PRIVATE DIAGNOSTIC" not in json.dumps(result)
+
+
+@pytest.fixture
+def evidence(tmp_path, monkeypatch):
+    # No client, compiler, controller or listener is involved. The DLL is inert data.
     pin = _base_pin()
     pin["codex_desktop_version"] = "26.1120.5083.0"
-    pin["backend"]["sha256"] = sha
-    pin["auto_adapted"] = {
-        "schema": da.DESKTOP_AUTO_ADAPT_SCHEMA,
-        "binary_sha256": sha,
-        "sources": svc.native_digest(ROOT),
-        "evidence": "ev.json",
-        "evidence_sha256": svc.file_sha256(ev_path),
-    }
-    pin_path = local_pins / "26.1120.5083.0-aaaaaaaaaaaa.json"
-    pin_path.write_text(json.dumps(pin), encoding="utf-8")
+    pin["backend"].update(sha256="a" * 64, code_sha256="b" * 64)
+    pin["derived_from"] = {"method": "fixture", "tier": "tier1"}
+    local = tmp_path / "pins"
+    path = local / "evidence" / "ev.json"
+    path.parent.mkdir(parents=True)
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"fixture")
+    monkeypatch.setattr(svc, "native_digest", lambda root: {"native/test.c": "c" * 64})
+    monkeypatch.setattr(svc, "normalized_sha256", lambda _path: svc.file_sha256(source))
+    name = f"{svc.DLL_PREFIX}{svc.build_key(pin, svc.native_digest(tmp_path))}.dll"
+    dll = tmp_path / "build" / "desktop-guard" / pin["codex_desktop_version"] / name
+    dll.parent.mkdir(parents=True)
+    dll.write_bytes(b"fixture")
+    identity = svc.auto_adapt_identity(pin, root=tmp_path)
+    doc = {**identity, "passed": True, "elapsed_s": 8.2,
+           "transports": {t: _report(t, name) for t in ("http", "wss")}}
+    pin["auto_adapted"] = {**identity, "method": "fixture", "tier": "tier1",
+                           "transports": ["http", "wss"], "evidence": path.name}
 
-    loaded = svc.load_pins(svc.PIN_DIR, local_pins, root=ROOT)
-    assert sha in loaded
+    def save():
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        if "auto_adapted" in pin:
+            pin["auto_adapted"]["evidence_sha256"] = svc.file_sha256(path)
+        (local / "fixture.json").write_text(json.dumps(pin), encoding="utf-8")
 
-    # Tamper evidence -> pin is silently skipped by load_pins
-    ev_path.write_text(json.dumps({"passed": False, "binary_sha256": sha}), encoding="utf-8")
-    assert sha not in svc.load_pins(svc.PIN_DIR, local_pins, root=ROOT)
+    def load():
+        return svc.load_pins(svc.PIN_DIR, local, root=tmp_path)
 
-    # Restore evidence, tamper source digest -> skipped
-    ev_path.write_text(json.dumps({"passed": True, "binary_sha256": sha}), encoding="utf-8")
-    pin["auto_adapted"]["sources"] = {"native/guard/desktop_guard.c": "0" * 64}
-    pin_path.write_text(json.dumps(pin), encoding="utf-8")
-    assert sha not in svc.load_pins(svc.PIN_DIR, local_pins, root=ROOT)
+    save()
+    return SimpleNamespace(pin=pin, sha=identity["binary_sha256"], doc=doc, local=local,
+                           save=save, load=load, source=source, path=path, dll=dll)
+
+
+@pytest.mark.parametrize("field", ["binary_sha256", "code_sha256", "pin_core_sha256", "version",
+                                   "backend_version", "suite_version", "dll_sha256", "schema",
+                                   "passed", "transports", "sources", "elapsed_s"])
+def test_evidence_rejects_mismatched_identity_even_with_fresh_digest(evidence, field):
+    evidence.doc[field] = 1 if field == "passed" else "stale"
+    evidence.save()
+    assert evidence.sha not in evidence.load()
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d.pop("http"),
+    lambda d: d.update(extra=d["http"]),
+    lambda d: d.update(wss=d["http"]),
+    lambda d: d["wss"].update(validated=1),
+    lambda d: d["wss"].update(synthetic_only=False),
+    lambda d: d["wss"].update(local_origin_only=False),
+    lambda d: d["wss"].update(same_pid_alive_throughout=False),
+    lambda d: d["wss"].update(denial_count=0),
+    lambda d: d["wss"].update(nonretry_bounded=False),
+    lambda d: d["wss"].update(errors=["timeout"]),
+    lambda d: d["wss"].update(dll="other.dll"),
+    lambda d: d["wss"]["modes"].pop("recover"),
+    lambda d: d["wss"]["phases"].pop(),
+    lambda d: d["http"]["phases"][0].update(phase="reconnect_deny"),
+    lambda d: d["http"]["phases"][0].update(ok=1),
+    lambda d: d["http"]["phases"][0].update(skipped=True),
+    lambda d: d["http"]["phases"][0].update(turn_status=None),
+    lambda d: d["http"]["phases"][0].update(turn_status="interrupted"),
+    lambda d: d["http"]["phases"][0].update(origin_target_requests=1),
+    lambda d: d["http"]["phases"][1].update(origin_target_requests=0),
+    lambda d: d["http"]["phases"][1].update(origin_target_requests=True),
+    lambda d: d["http"]["phases"][1].update(turn_status="failed"),
+    lambda d: d["http"]["phases"][1].update(expect_reach_origin=False),
+])
+def test_evidence_recomputes_both_transports_with_fresh_digest(evidence, change):
+    change(evidence.doc["transports"])
+    evidence.save()
+    assert evidence.sha not in evidence.load()
+
+
+def test_evidence_rejects_legacy_flags_and_unstamped_local_pin(evidence):
+    evidence.doc.clear()
+    evidence.doc.update(passed=True, binary_sha256=evidence.sha)
+    evidence.save()
+    assert evidence.sha not in evidence.load()
+    del evidence.pin["auto_adapted"]
+    evidence.save()
+    assert evidence.sha not in evidence.load()
+
+
+def test_evidence_rechecks_files_and_candidate(evidence):
+    assert evidence.sha in evidence.load()
+    for file in (evidence.path, evidence.source, evidence.dll):
+        raw = file.read_bytes()
+        file.write_bytes(raw + b" ")
+        assert evidence.sha not in evidence.load()
+        file.write_bytes(raw)
+    evidence.pin["package_full_name"] = "changed"
+    evidence.save()
+    assert evidence.sha not in evidence.load()
+
+
+@pytest.mark.parametrize("change", [
+    {"evidence": "../evidence/ev.json"}, {"tier": "other"}, {"method": "other"},
+    {"transports": ["wss", "wss"]}, {"suite_version": "desktop-auto-adapt/1"},
+])
+def test_evidence_rejects_wrong_stamp(evidence, change):
+    evidence.pin["auto_adapted"].update(change)
+    evidence.save()
+    assert evidence.sha not in evidence.load()
+
+
+def test_evidence_unreadable_local_pin_does_not_break_trusted_pins(evidence):
+    damaged = _base_pin()
+    damaged["backend"]["sha256"] = ["a"] * 64
+    (evidence.local / "bad.json").write_text(json.dumps(damaged), encoding="utf-8")
+    (evidence.local / "partial.json").write_bytes(b"{")
+    assert {evidence.sha, _base_pin()["backend"]["sha256"]}.issubset(evidence.load())
+
+
+def test_evidence_resigned_chain_requires_valid_parent_and_unchanged_settings(evidence):
+    pin = evidence.load()[evidence.sha]
+    child = svc.derive_pin(pin, "f" * 64, "b" * 64, "1.2.3", evidence.local)
+    svc.derive_pin(child, "e" * 64, "b" * 64, "1.2.2", evidence.local)
+    shas = {"f" * 64, "e" * 64}
+    assert shas.issubset(evidence.load())
+    data = child["_path"].read_bytes()
+    different = json.loads(data)
+    different["abi"]["http_denied_tag"] += 1
+    child["_path"].write_text(json.dumps(different), encoding="utf-8")
+    assert not shas.intersection(evidence.load())
+    child["_path"].write_bytes(data)
+    evidence.path.write_bytes(b"corrupt")
+    assert not shas.intersection(evidence.load())
 
 
 def test_synthetic_pe_tier1_locator_extracts_all_hooks_and_rust_abi_tags(tmp_path):
@@ -279,8 +462,56 @@ def test_synthetic_pe_tier1_locator_extracts_all_hooks_and_rust_abi_tags(tmp_pat
         "wss_denied_tag": 27,
         "api_error_denied_tag": 27,
         "api_error_build_tag": 9,
+        "http_body_ptr_offset": 8,
+        "http_body_len_offset": 16,
     }
     assert candidates[1].abi["api_error_build_tag"] == 8
+
+
+def test_locator_handles_relocated_http_body_fields(tmp_path):
+    exe, _ = _build_synthetic_codex_pe(tmp_path / "codex.exe", body_layouts=((40, 48),))
+    candidates = da.locate_desktop_candidates(exe, [_base_pin()])
+    assert candidates
+    assert all(candidate.abi["http_body_ptr_offset"] == 40
+               and candidate.abi["http_body_len_offset"] == 48 for candidate in candidates)
+
+
+@pytest.mark.parametrize("layouts", [(), ((8, 24),), ((8, 16), (40, 48))])
+def test_locator_rejects_missing_inconsistent_or_ambiguous_http_body_layout(tmp_path, layouts):
+    exe, _ = _build_synthetic_codex_pe(tmp_path / "codex.exe", body_layouts=layouts)
+    assert da.locate_desktop_candidates(exe, [_base_pin()]) == []
+
+
+@pytest.mark.parametrize("offsets", [
+    {"http_body_ptr_offset": 40},
+    {"http_body_len_offset": 48},
+    {"http_body_ptr_offset": True, "http_body_len_offset": 16},
+    {"http_body_ptr_offset": "40", "http_body_len_offset": 48},
+    {"http_body_ptr_offset": 9, "http_body_len_offset": 17},
+    {"http_body_ptr_offset": 0, "http_body_len_offset": 8},
+    {"http_body_ptr_offset": 40, "http_body_len_offset": 40},
+    {"http_body_ptr_offset": 40, "http_body_len_offset": 56},
+    {"http_body_ptr_offset": 256, "http_body_len_offset": 264},
+    {"http_body_ptr_offset": -8, "http_body_len_offset": 0},
+])
+def test_pin_rejects_unsafe_http_body_offsets(tmp_path, offsets):
+    pin = _base_pin()
+    pin["abi"].update(offsets)
+    with pytest.raises(ValueError, match="invalid desktop guard pin"):
+        svc._validate_pin(pin, tmp_path / "bad.json")
+
+
+def test_http_body_offsets_preserve_legacy_pins_and_invalidate_build_cache(tmp_path):
+    old = _base_pin()
+    svc._validate_pin(old, tmp_path / "old.json")
+    assert "-DHTTP_BODY_PTR_OFFSET=8" in svc.compile_defines(old)
+    assert "-DHTTP_BODY_LEN_OFFSET=16" in svc.compile_defines(old)
+    new = {**old, "abi": {**old["abi"], "http_body_ptr_offset": 40,
+                         "http_body_len_offset": 48}}
+    svc._validate_pin(new, tmp_path / "new.json")
+    assert "-DHTTP_BODY_PTR_OFFSET=40" in svc.compile_defines(new)
+    assert "-DHTTP_BODY_LEN_OFFSET=48" in svc.compile_defines(new)
+    assert svc.build_key(old, {}) != svc.build_key(new, {})
 
 
 def test_is_own_descendant_filters_supervisor_probe_children():

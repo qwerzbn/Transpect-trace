@@ -368,6 +368,7 @@ def run_session(test: dict, binary: Path, openssl: str, deny_mode: str,
                     "records": records,
                 }, ensure_ascii=False, indent=2), encoding="utf-8")
             decisions = []
+            denial_reasons = []
             blocked_items = []
             collection_trace = []
             if (run_dir / "native-audit.jsonl").exists():
@@ -376,6 +377,8 @@ def run_session(test: dict, binary: Path, openssl: str, deny_mode: str,
                     row = json.loads(line)
                     if row.get("route_event") == "model.request":
                         decisions.append(row.get("decision"))
+                        if row.get("decision") == "deny":
+                            denial_reasons.append(row.get("reason"))
             if (run_dir / "collection.jsonl").exists():
                 for line in (run_dir / "collection.jsonl").read_text(
                         encoding="utf-8").splitlines():
@@ -405,6 +408,7 @@ def run_session(test: dict, binary: Path, openssl: str, deny_mode: str,
                     encoding="utf-8").splitlines() if line.strip()]
             return {"exit": exit_code,
                     "decisions": decisions,
+                    "denial_reasons": denial_reasons,
                     "blocked_items": blocked_items,
                     "collection_trace": collection_trace[-24:],
                     "post_count": len(posts),

@@ -12,16 +12,17 @@ import binascii
 import hashlib
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
 import threading
-import time
 from urllib.parse import urlsplit
 import uuid
 
+from ..observe.semantics import decoded_tool_arguments, parse_request_json
 from ..protect.claude_policy import create_claude_engine
+from ..protect.content_dlp import inspect_safely
+from ..protect.request_budget import DEADLINE, RequestBudget, request_scope
 from .policy import GuardRequest
 
 
@@ -60,9 +61,9 @@ def _public_denial_reason(reason: str) -> str:
         return "请求地址或请求头包含敏感内容"
     if reason == "destination is not an allowed origin":
         return "目标地址未获准"
-    if "deadline exceeded" in reason:
+    if reason == "DECISION_DEADLINE_EXCEEDED" or "deadline exceeded" in reason:
         return "本地检查超时"
-    if reason in ("MODEL_PROXY_CHECK_FAILED", "MODEL_PROXY_AUDIT_FAILED"):
+    if reason in ("INSPECTION_FAILED", "MODEL_PROXY_CHECK_FAILED", "MODEL_PROXY_AUDIT_FAILED"):
         return "本地检查暂不可用"
     return "请求内容无法完整检查"
 
@@ -89,32 +90,18 @@ def _generic_json_views(raw: bytes) -> tuple[str, str]:
     cannot be proved safe by a text scanner, so they fail closed. No rewritten
     bytes are returned: signed provider requests remain byte-identical.
     """
-    def unique_pairs(pairs):
-        value = {}
-        for key, item in pairs:
-            if key in value:
-                raise ValueError("duplicate JSON key")
-            value[key] = item
-        return value
-
-    def invalid_constant(value):
-        raise ValueError("nonfinite JSON number")
-
-    parsed = json.loads(raw.decode("utf-8", "strict"),
-                        object_pairs_hook=unique_pairs,
-                        parse_constant=invalid_constant)
-    if (not isinstance(parsed, dict)
-            or not any(key in parsed and parsed[key] for key in _MODEL_FIELDS)):
+    try:
+        parsed = parse_request_json(raw)
+        arguments = decoded_tool_arguments(parsed)
+    except ValueError:
+        # Do not carry parser diagnostics or request substrings to the audit.
+        raise ValueError("invalid model JSON") from None
+    if not any(key in parsed and parsed[key] for key in _MODEL_FIELDS):
         raise ValueError("unrecognized model JSON")
     leaves: list[str] = []
     values: list[str] = []
-    count = 0
 
-    def walk(node, depth=0):
-        nonlocal count
-        count += 1
-        if count > 100_000 or depth > 64:
-            raise ValueError("model JSON traversal limit")
+    def walk(node):
         if isinstance(node, dict):
             kind = node.get("type")
             if isinstance(kind, str) and kind in _OPAQUE_PARTS:
@@ -123,10 +110,10 @@ def _generic_json_views(raw: bytes) -> tuple[str, str]:
                 leaves.append(key)
                 if key.lower() in _OPAQUE_KEYS:
                     raise ValueError("referenced attachment requires a parser")
-                walk(item, depth + 1)
+                walk(item)
         elif isinstance(node, list):
             for item in node:
-                walk(item, depth + 1)
+                walk(item)
         elif isinstance(node, str):
             if node.startswith("data:") or "\x00" in node:
                 raise ValueError("opaque or invalid model string")
@@ -141,13 +128,15 @@ def _generic_json_views(raw: bytes) -> tuple[str, str]:
             leaves.append(node)
             values.append(node)
         elif isinstance(node, (int, float)) and not isinstance(node, bool):
-            if isinstance(node, float) and not math.isfinite(node):
-                raise ValueError("nonfinite JSON number")
             number = str(node)
             leaves.append(number)
             values.append(number)
 
     walk(parsed)
+    # Keep the original provider view and scan decoded argument values with
+    # the same opaque-content restrictions. Signed bytes remain untouched.
+    for value in arguments.values():
+        walk(value)
     return "\n".join(leaves), "".join(values)
 
 
@@ -211,18 +200,37 @@ class ClaudeModelProxyPolicy:
         self.engine = create_claude_engine(config.state_dir)
         self.audit_file = config.state_dir / "model-proxy-audit.jsonl"
         self._lock = threading.RLock()
+        self._audit_lock = threading.Lock()
 
     def _write_audit(self, row: dict) -> None:
         self.audit_file.parent.mkdir(parents=True, exist_ok=True)
-        with self.audit_file.open("a", encoding="utf-8") as stream:
+        with self._audit_lock, self.audit_file.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(row, sort_keys=True) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
 
+    def _blocking_rules(self, detector, text: str) -> tuple[str, ...]:
+        """Report content matches only after the required inspection completed."""
+        verdict = inspect_safely(detector.inspect_text, text)
+        policy = self.engine.gate.evaluate_policy(verdict)
+        if failure := policy.inspection_failure:
+            raise ValueError(failure)
+        if policy.authorized:
+            return ()
+        if not policy.acted_rule_ids:
+            raise ValueError("INSPECTION_FAILED")
+        return policy.acted_rule_ids
+
     def decide(self, *, client_connection_id: str, method: str, url: str,
                headers: list[tuple[str, str]],
                body: bytes, content_type: str, content_encoding: str) -> ModelProxyDecision:
-        began = time.monotonic()
+        with request_scope() as budget:
+            return self._decide(budget, client_connection_id, method, url, headers, body,
+                                content_type, content_encoding)
+
+    def _decide(self, budget: RequestBudget, client_connection_id: str, method: str,
+                url: str, headers: list[tuple[str, str]], body: bytes,
+                content_type: str, content_encoding: str) -> ModelProxyDecision:
         request_id = uuid.uuid4().hex
         original_sha = hashlib.sha256(body).hexdigest() if isinstance(body, bytes) else ""
         archive_record_id = None
@@ -252,9 +260,10 @@ class ClaudeModelProxyPolicy:
                 raise ValueError("transfer encoding requires separate validation")
             # Authorization values are forwarded as supplied by Claude, but
             # never written to the proxy audit or to the request archive.
-            with self._lock:
+            with budget.acquire(self._lock):
                 archive, detector = self.engine.gate._prepare()
-                archive_record_id = archive.save("model_request", body).record_id
+                archive_record_id = budget.archive_model(archive, body).record_id
+                budget.check()
                 for key, value in [("url", url), *[(key, value) for key, value in headers
                                                   if key.lower() not in _AUTH_HEADERS]]:
                     if key.lower() == "anthropic-beta":
@@ -267,10 +276,9 @@ class ClaudeModelProxyPolicy:
                                        for part in flags)):
                             raise ValueError("invalid anthropic-beta metadata")
                         continue
-                    header_verdict = detector.inspect_text(value)
-                    if self.engine.gate.actionable(header_verdict) != "ALLOW":
-                        raise ValueError("sensitive URL or header "
-                                         + ",".join(header_verdict.rule_ids))
+                    header_rules = self._blocking_rules(detector, value)
+                    if header_rules:
+                        raise ValueError("sensitive URL or header " + ",".join(header_rules))
                 signed = any(
                     k.lower() in ("x-amz-content-sha256", "x-amz-date") or
                     (k.lower() == "authorization" and
@@ -297,17 +305,13 @@ class ClaudeModelProxyPolicy:
                 else:
                     dialect = "generic_model_json"
                     views = _generic_json_views(body)
-                    reasons = []
-                    for view in views:
-                        checked = detector.inspect_text(view)
-                        if self.engine.gate.actionable(checked) != "ALLOW":
-                            reasons.extend(checked.rule_ids)
+                    reasons = {rule for view in views
+                               for rule in self._blocking_rules(detector, view)}
                     allowed = not reasons
                     reason = ("REQUIRED_CHECKS_COMPLETE" if allowed else
-                              "SENSITIVE_OR_AMBIGUOUS_CONTENT:" + ",".join(sorted(set(reasons))))
+                              "SENSITIVE_OR_AMBIGUOUS_CONTENT:" + ",".join(sorted(reasons)))
                     forwarded = body
-                if time.monotonic() - began > 2.0:
-                    raise ValueError("model proxy decision deadline exceeded")
+                budget.check()
                 forward_sha = hashlib.sha256(forwarded).hexdigest() if allowed else None
                 row = {"schema": "transpect.claude-model-proxy-audit/1.0",
                        "request_id": request_id, "guard_session_id": guard_session_id,
@@ -317,45 +321,35 @@ class ClaudeModelProxyPolicy:
                        "original_sha256": original_sha, "forward_sha256": forward_sha,
                        "original_bytes": len(body),
                        "forward_bytes": len(forwarded) if allowed else 0}
-                self._write_audit(row)
+                try:
+                    self._write_audit(row)
+                except Exception as error:
+                    raise ValueError("MODEL_PROXY_AUDIT_FAILED") from error
+                budget.check()
                 return ModelProxyDecision(allowed, reason, request_id,
                                           original_sha, forward_sha,
                                           forwarded if allowed else None)
-        except ValueError as error:
-            reason = str(error)
+        except Exception as error:
+            reason = (DEADLINE if isinstance(error, TimeoutError) or budget.expired()
+                      else str(error) if type(error) is ValueError
+                      else "MODEL_PROXY_CHECK_FAILED")
+            budget.cancel(reason)
+            # A busy policy worker cannot prevent a timeout denial from being
+            # returned. The audit writer has its own lock.
             try:
-                with self._lock:
-                    self._write_audit({
-                        "schema": "transpect.claude-model-proxy-audit/1.0",
-                        "request_id": request_id, "guard_session_id": guard_session_id,
-                        "decision": "deny", "reason": reason,
-                        "dialect": dialect, "archive_record_id": archive_record_id,
-                        "origin_sha256": hashlib.sha256(str(url).encode()).hexdigest(),
-                        "original_sha256": original_sha, "forward_sha256": None,
-                        "original_bytes": len(body) if isinstance(body, bytes) else 0,
-                        "forward_bytes": 0,
-                    })
+                self._write_audit({
+                    "schema": "transpect.claude-model-proxy-audit/1.0",
+                    "request_id": request_id, "guard_session_id": guard_session_id,
+                    "decision": "deny", "reason": reason,
+                    "dialect": dialect, "archive_record_id": archive_record_id,
+                    "origin_sha256": hashlib.sha256(str(url).encode()).hexdigest(),
+                    "original_sha256": original_sha, "forward_sha256": None,
+                    "original_bytes": len(body) if isinstance(body, bytes) else 0,
+                    "forward_bytes": 0,
+                })
             except Exception:
                 reason = "MODEL_PROXY_AUDIT_FAILED"
             return ModelProxyDecision(False, reason, request_id, original_sha)
-        except Exception:
-            # A failed check or failed audit cannot release application bytes.
-            try:
-                with self._lock:
-                    self._write_audit({
-                        "schema": "transpect.claude-model-proxy-audit/1.0",
-                        "request_id": request_id, "guard_session_id": guard_session_id,
-                        "decision": "deny", "reason": "MODEL_PROXY_CHECK_FAILED",
-                        "dialect": dialect, "archive_record_id": archive_record_id,
-                        "origin_sha256": hashlib.sha256(str(url).encode()).hexdigest(),
-                        "original_sha256": original_sha, "forward_sha256": None,
-                        "original_bytes": len(body) if isinstance(body, bytes) else 0,
-                        "forward_bytes": 0,
-                    })
-            except Exception:
-                pass
-            return ModelProxyDecision(False, "MODEL_PROXY_CHECK_FAILED", request_id,
-                                      original_sha)
 
 
 class ClaudeModelProxyAddon:
@@ -384,6 +378,10 @@ class ClaudeModelProxyAddon:
         flow.request.stream = False
 
     def request(self, flow) -> None:
+        with request_scope() as budget:
+            self._request(flow, budget)
+
+    def _request(self, flow, budget: RequestBudget) -> None:
         from mitmproxy import http
         flow.response = http.Response.make(503, b"Local model DLP unavailable")
         try:
@@ -391,6 +389,7 @@ class ClaudeModelProxyAddon:
             body = request.get_content(strict=True)
             if body is None:
                 return
+            budget.check()
             verdict = self.policy.decide(
                 client_connection_id=str(flow.client_conn.id),
                 method=request.method, url=request.pretty_url,
@@ -409,10 +408,12 @@ class ClaudeModelProxyAddon:
                 return
             if verdict.forward_body != body:
                 request.content = verdict.forward_body
+            budget.check()
             flow.metadata["ttrace_model_proxy_approved"] = True
             flow.metadata["ttrace_model_proxy_request_id"] = verdict.request_id
             flow.response = None
         except Exception as error:
+            budget.cancel(DEADLINE if budget.expired() else "MODEL_PROXY_ADAPTER_FAILED")
             _LOG.warning("model proxy adapter failed: %s", type(error).__name__)
             return
 

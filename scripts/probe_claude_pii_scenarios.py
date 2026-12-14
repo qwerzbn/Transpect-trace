@@ -71,7 +71,7 @@ def run_case(case: Case, binary: Path, openssl: str) -> dict:
             state = directory / "state"
             exit_code = lab.run_print(
                 prompt, binary=binary, state_dir=state, child_env=env,
-                child_cwd=directory,
+                child_cwd=directory, child_stdout=subprocess.DEVNULL,
                 child_args=("--tools", "", "--system-prompt-file", str(system)))
             origin.close()
             records = origin.snapshot()
@@ -114,6 +114,7 @@ def run_case(case: Case, binary: Path, openssl: str) -> dict:
                 if any(record["app_bytes"] for record in records):
                     raise AssertionError("denied request sent TLS application bytes upstream")
             return {"case": case.name, "exit": exit_code, "decision": row["decision"],
+                    "reason": row.get("reason"),
                     "body_bytes": len(archived), "marker_offset": marker_offset,
                     "audit_sha256": row["request_sha256"], "archive_sha256": digest,
                     "upstream_app_bytes": sum(record["app_bytes"] for record in records)}

@@ -18,14 +18,21 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 import json
+import math
 import ntpath
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
 import time
 from typing import Callable
+
+from . import hub
+from .atomic_json import write_json
+from .policy_sources import policy_sources
+
 
 ROOT = Path(__file__).resolve().parents[3]
 PIN_DIR = ROOT / "deploy" / "desktop-guard"
@@ -43,8 +50,8 @@ COMPILED = (GUARD_SOURCE,
             f"{THIRD_PARTY}/minhook/src/trampoline.c",
             f"{THIRD_PARTY}/minhook/src/hde/hde64.c")
 HOOK_NAMES = ("http", "wss", "drop_headers", "api_error_map")
-SUPERVISOR_MUTEX = "Local\\ttrace-desktop-guard-supervisor"
-SUPERVISOR_STOP = "Local\\ttrace-desktop-guard-stop"
+SUPERVISOR_MUTEX = hub.SERVICE_MUTEXES["codex"]
+SUPERVISOR_STOP = hub.SERVICE_STOP_EVENTS["codex"]
 
 
 # --------------------------------------------------------------------------
@@ -65,13 +72,27 @@ def _is_u64_int(value) -> bool:
     return type(value) is int and 0 <= value <= 0xFFFFFFFFFFFFFFFF
 
 
+def _http_body_offsets(abi: dict) -> tuple[int, int]:
+    """Old validated pins predate these fields; partial/new invalid layouts fail closed."""
+    keys = ("http_body_ptr_offset", "http_body_len_offset")
+    if not any(key in abi for key in keys):
+        return 8, 16
+    pointer, length = (abi.get(key) for key in keys)
+    if not (type(pointer) is int and type(length) is int
+            and 8 <= pointer < length <= 256 and pointer % 8 == 0
+            and length == pointer + 8):
+        raise ValueError("invalid HTTP body layout")
+    return pointer, length
+
+
 def _validate_pin(pin: dict, origin: Path) -> dict:
     try:
+        _http_body_offsets(pin["abi"])
         code = pin["backend"].get("code_sha256")
         ok = (pin["schema"] == PIN_SCHEMA
-              and isinstance(pin["codex_desktop_version"], str)
-              and len(pin["backend"]["sha256"]) == 64
-              and (code is None or (isinstance(code, str) and len(code) == 64))
+              and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}", pin["codex_desktop_version"])
+              and re.fullmatch(r"[0-9a-f]{64}", pin["backend"]["sha256"])
+              and (code is None or re.fullmatch(r"[0-9a-f]{64}", code))
               and isinstance(pin["backend"]["version"], str)
               and set(pin["hooks"]) == set(HOOK_NAMES)
               and all(int(pin["hooks"][name]["rva"], 16) > 0
@@ -92,34 +113,85 @@ def _validate_pin(pin: dict, origin: Path) -> dict:
     return pin
 
 
+def read_evidence_json(raw: bytes) -> dict:
+    """Reject ambiguous identities or duplicate transport and result fields."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate evidence key")
+        return obj
+
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise ValueError("expected evidence object")
+    return value
+
+
+def auto_adapt_source_hashes(root: Path = ROOT, *, native: dict | None = None) -> dict[str, str]:
+    """Source inputs for the native build, policy runtime and isolated probes."""
+    sources = dict(native) if native is not None else native_digest(root)
+    paths = policy_sources(root, "desktop")
+    scripts = ("_build_support", "probe_codex_tls", "probe_desktop_paths_vm",
+               "probe_desktop_guard_production_lab", "probe_desktop_backend_lab",
+               "probe_desktop_capture_current_lab", "probe_desktop_guard_failstop_current_lab",
+               "probe_desktop_guard_graceful_current_lab")
+    paths.extend(root / "scripts" / f"{name}.py" for name in scripts)
+    sources.update({path.relative_to(root).as_posix(): normalized_sha256(path) for path in paths})
+    return sources
+
+
+def auto_adapt_identity(pin: dict, *, root: Path = ROOT) -> dict:
+    """Identify exactly the candidate, artifact, runtime and lab under test."""
+    from . import desktop_adapt as adapt
+    version = pin["codex_desktop_version"]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}", version):
+        raise ValueError("invalid desktop evidence version")
+    core = {k: v for k, v in pin.items() if k not in ("auto_adapted", "_path", "_sha256")}
+    data = json.dumps(core, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8")
+    native = native_digest(root)
+    dll = root / "build" / "desktop-guard" / version / f"{DLL_PREFIX}{build_key(pin, native)}.dll"
+    sources = auto_adapt_source_hashes(root, native=native)
+    return {"schema": adapt.DESKTOP_AUTO_ADAPT_SCHEMA,
+            "suite_version": adapt.DESKTOP_AUTO_ADAPT_SUITE_VERSION,
+            "binary_sha256": pin["backend"]["sha256"], "code_sha256": pin["backend"]["code_sha256"],
+            "version": version, "backend_version": pin["backend"]["version"],
+            "pin_core_sha256": hashlib.sha256(data).hexdigest(), "sources": sources,
+            "dll": dll.name, "dll_sha256": file_sha256(dll)}
+
+
 def auto_adapted_pin_valid(pin: dict, *, root: Path = ROOT) -> bool:
-    """Verify integrity of a locally auto-adapted Codex pin (sources + evidence)."""
-    meta = pin.get("auto_adapted")
-    if meta is None:
-        return True
-    if not isinstance(meta, dict):
-        return False
-    if meta.get("schema") != "transpect.desktop-guard.auto-adapted/1.0":
-        return False
-    if meta.get("binary_sha256") != pin["backend"]["sha256"]:
-        return False
-    if meta.get("sources") != native_digest(root):
-        return False
-    evidence_name = meta.get("evidence")
-    evidence_sha = meta.get("evidence_sha256")
-    pin_path = pin.get("_path")
-    if not (isinstance(evidence_name, str) and isinstance(evidence_sha, str) and pin_path):
-        return False
-    evidence_path = Path(pin_path).parent / "evidence" / evidence_name
+    """A successful flag alone does not constitute either transport's proof."""
+    from . import desktop_adapt as adapt
     try:
-        if not evidence_path.is_file() or file_sha256(evidence_path) != evidence_sha:
+        meta = pin["auto_adapted"]
+        origin = pin.get("derived_from")
+        if (not isinstance(meta, dict)
+                or not isinstance(origin, dict)
+                or not all(isinstance(meta.get(k), str) and meta[k] and meta[k] == origin.get(k)
+                           for k in ("tier", "method"))
+                or meta.get("suite_version") != adapt.DESKTOP_AUTO_ADAPT_SUITE_VERSION
+                or meta.get("transports") != list(adapt.VERIFY_TRANSPORTS)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.json", meta["evidence"])):
             return False
-        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        parent = Path(pin["_path"]).parent
+        path = parent / "evidence" / meta["evidence"]
+        if path.is_symlink() or not path.resolve(strict=True).is_relative_to(parent.resolve() / "evidence"):
+            return False
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != meta.get("evidence_sha256"):
+            return False
+        evidence = read_evidence_json(raw)
+        identity = auto_adapt_identity(pin, root=root)
+        elapsed = evidence.get("elapsed_s")
+        return (evidence.get("passed") is True
+                and type(elapsed) in (int, float) and elapsed >= 0 and math.isfinite(elapsed)
+                and set(evidence) == set(identity) | {"passed", "elapsed_s", "transports"}
+                and all(meta.get(key) == expected == evidence.get(key)
+                        for key, expected in identity.items())
+                and adapt._reports_valid(evidence["transports"], identity["dll"]))
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, RuntimeError):
         return False
-    return (isinstance(evidence, dict)
-            and evidence.get("passed") is True
-            and evidence.get("binary_sha256") == pin["backend"]["sha256"])
 
 
 def load_pins(directory: Path = PIN_DIR, local_directory: Path | None = None,
@@ -130,20 +202,55 @@ def load_pins(directory: Path = PIN_DIR, local_directory: Path | None = None,
     `local_directory` holds pins this machine derived automatically.
     """
     pins = {}
-    for folder in (directory, local_directory):
+    derived = []
+    for local, folder in ((False, directory), (True, local_directory)):
         if folder is None or not Path(folder).is_dir():
             continue
         for path in sorted(Path(folder).glob("*.json")):
-            value = json.loads(path.read_text(encoding="utf-8"))
-            if (isinstance(value, dict)
-                    and (value.get("production_ready") is False
-                         or value.get("status") == "candidate_lab_only")):
-                raise ValueError(f"candidate pin cannot be loaded by the desktop guard: {path.name}")
-            pin = _validate_pin(value, path)
-            pin = {**pin, "_path": path, "_sha256": normalized_sha256(path)}
-            if "auto_adapted" in pin and not auto_adapted_pin_valid(pin, root=root):
+            try:
+                raw = path.read_bytes()
+                value = read_evidence_json(raw)
+                if (("production_ready" in value and value["production_ready"] is not True)
+                        or value.get("status") == "candidate_lab_only"):
+                    raise ValueError(f"candidate pin cannot be loaded by the desktop guard: {path.name}")
+                pin = {**_validate_pin(value, path), "_path": path,
+                       "_sha256": hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()}
+            except (OSError, ValueError, RecursionError):
+                if local:
+                    continue  # A damaged local candidate cannot disable other accepted versions.
+                raise
+            if "auto_adapted" in pin:
+                if not auto_adapted_pin_valid(pin, root=root):
+                    continue
+            elif local:
+                # Removing a stamp must not turn a local candidate into a trusted
+                # shipped pin. Only a verified same-code derivation may omit it.
+                derived.append(pin)
                 continue
             pins.setdefault(pin["backend"]["sha256"], pin)
+    # File naming/order does not establish provenance. Resolve re-signings
+    # only when the parent has already passed the checks above.
+    while derived:
+        pending = []
+        for pin in derived:
+            origin = pin.get("derived_from")
+            if not isinstance(origin, dict) or origin.get("method") != "identical_code_resigned":
+                continue
+            parent_sha = origin.get("backend_sha256")
+            if not isinstance(parent_sha, str):
+                continue
+            base = pins.get(parent_sha)
+            if base is None:
+                pending.append(pin)
+            elif (base["codex_desktop_version"] == origin.get("codex_desktop_version")
+                  and pin["backend"].get("code_sha256")
+                  and pin["backend"]["code_sha256"] == base["backend"].get("code_sha256")
+                  and pin["backend"]["version"] == base["backend"]["version"]
+                  and pin["hooks"] == base["hooks"] and pin["abi"] == base["abi"]):
+                pins.setdefault(pin["backend"]["sha256"], pin)
+        if len(pending) == len(derived):
+            break
+        derived = pending
     if not pins:
         raise ValueError(f"no desktop guard pins in {directory}")
     return pins
@@ -278,10 +385,13 @@ def compile_defines(pin: dict) -> list[str]:
         return f"-D{name}={{" + ",".join(f"0x{byte:02x}" for byte in data) + "}"
 
     hooks, abi = pin["hooks"], pin["abi"]
+    body_pointer, body_length = _http_body_offsets(abi)
     return ["-DJSMN_PARENT_LINKS", "-DTTRACE_FAIL_STOP_DENY=0",
             "-DTTRACE_GRACEFUL_LEASE=1", "-DTTRACE_NONRETRY_DENY_LAB=1",
             "-DHTTP_EMPTY_ERROR_STRING=0",
             f"-DHTTP_DENIED_TAG={_c_u64_dec(abi['http_denied_tag'])}",
+            f"-DHTTP_BODY_PTR_OFFSET={body_pointer}",
+            f"-DHTTP_BODY_LEN_OFFSET={body_length}",
             f"-DWSS_SUCCESS_TAG={_c_u64_hex(abi['wss_success_tag'])}",
             f"-DWSS_DENIED_TAG={_c_u64_dec(abi['wss_denied_tag'])}",
             f"-DAPI_ERROR_DENIED_TAG={abi.get('api_error_denied_tag', 25)}",
@@ -618,6 +728,25 @@ class BackendStatus:
     tools_denied: int = 0
     last_decision: str = ""
     seen_at: float = field(default_factory=time.time)
+    version: str = ""
+    binary_sha256: str = ""
+    attached_at: str = ""
+
+    def snapshot(self, pins: dict[str, dict]) -> dict:
+        """Map the controller's model-only ready signal to public capability state."""
+        row = vars(self).copy()
+        pin = pins.get(row["binary_sha256"])
+        row["model_verified"] = False
+        if row["state"] == "PROTECTED":
+            # The lab/controller protocol predates independent egress checks.
+            row["state"] = "HOOK_READY_LIMITED"
+            row["model_verified"] = bool(
+                row["attached_at"] and pin and row["version"]
+                and pin["codex_desktop_version"] == row["version"]
+                and pin["backend"]["sha256"] == row["binary_sha256"])
+            row["detail"] = ("模型路径已接入，工具出口未独立验收" if row["model_verified"]
+                             else "未能核对当前进程的接入时间或版本凭据")
+        return row
 
 
 class _DecisionLog:
@@ -769,8 +898,10 @@ class BackendController(threading.Thread):
                         raise
                     time.sleep(0.5)
             status.attach_ms = (time.monotonic() - began) * 1000
+            status.attached_at = datetime.now().isoformat(timespec="seconds")
             status.state = "PROTECTED"
-            self.log(f"[Codex {pid}] 已接入防护（{status.mode}，{status.attach_ms:.0f} ms）")
+            self.log(f"[Codex {pid}] 已接入模型路径（{status.mode}，{status.attach_ms:.0f} ms），"
+                     "工具出口未独立验收")
             while not self.stop_requested.is_set():
                 if k.WaitForSingleObject(process, 250) == 0:
                     status.state, status.detail = "EXITED", "Codex 后端已退出"
@@ -806,16 +937,7 @@ class BackendController(threading.Thread):
 # --------------------------------------------------------------------------
 
 def _write_state(path: Path, value: dict) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    for attempt in range(40):
-        try:
-            os.replace(temporary, path)
-            return
-        except PermissionError:
-            if attempt == 39:
-                raise
-            time.sleep(0.05)
+    write_json(path, value, attempts=40)
 
 
 def create_desktop_engine(config):
@@ -1047,6 +1169,7 @@ class Supervisor:
         except OSError as error:
             status.state, status.detail = "FAILED", f"cannot hash backend: {error}"
             return
+        status.binary_sha256 = sha
         image_path = Path(details["image_path"])
         try:
             pin = self.adapt(image_path)
@@ -1076,6 +1199,7 @@ class Supervisor:
                      f"代码与已验证版本不同，需要人工适配；请暂缓在其他电脑上推送此版本。"
                      f"已支持：{supported}")
             return
+        status.version = pin["codex_desktop_version"]
         status.state = "STARTING"
         status.detail = ""
         controller = BackendController(details, self.dlls[sha], self.engine, self.results,
@@ -1086,27 +1210,30 @@ class Supervisor:
 
     def state(self) -> dict:
         with self.adapt_lock:
-            pins_snapshot = list(self.pins.values())
+            pins_snapshot = self.pins.copy()
             adapting = sorted(sha[:12] for sha, worker in self._adapting.items() if worker.is_alive())
+        backends = [status.snapshot(pins_snapshot) for status in self.backends.values()]
+        live = [row for row in backends if row["state"] != "EXITED"]
+        verified = bool(live) and all(row["model_verified"] for row in live)
+        reason = ("当前所有后端的模型路径均已接入并核对版本" if verified else
+                  "等待 Codex 后端" if not live else "存在未接入或未核对版本的后端")
         return {"schema": STATE_SCHEMA, "supervisor_pid": os.getpid(),
                 "started_at": self.started.isoformat(timespec="seconds"),
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
                 "run_dir": str(self.run_dir),
-                "supported_versions": sorted({p["codex_desktop_version"] for p in pins_snapshot}),
-                "adapted_versions": sorted({p["codex_desktop_version"] for p in pins_snapshot
+                "supported_versions": sorted({p["codex_desktop_version"] for p in pins_snapshot.values()}),
+                "adapted_versions": sorted({p["codex_desktop_version"] for p in pins_snapshot.values()
                                             if "derived_from" in p or "auto_adapted" in p}),
                 "adapting": adapting,
-                "backends": [vars(status) for status in self.backends.values()]}
+                "coverage": {"ready": verified, "reason": reason},
+                "egress": {"ready": False, "reason": "工具出口未独立验收"},
+                "backends": backends}
 
     def run(self) -> None:
-        guard = self.k.CreateMutexW(None, True, SUPERVISOR_MUTEX)
-        if not guard:
-            raise c.WinError(c.get_last_error())
-        if c.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-            self.k.CloseHandle(guard)
-            raise RuntimeError("防护已在运行（./start.sh status 查看）")
-        stop_event = self.k.CreateEventW(None, True, False, SUPERVISOR_STOP)
-        self.k.ResetEvent(stop_event)
+        with hub.supervisor_session("codex", self.k) as active:
+            self._run_enabled(active)
+
+    def _run_enabled(self, active: Callable[[], bool]) -> None:
         state_file = self.state_dir / "state.json"
         try:
             self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -1114,7 +1241,7 @@ class Supervisor:
             self.log(f"防护已启动，正在监视 Codex。记录目录：{self.run_dir}")
             last_write = last_packages = 0.0
             known: set[int] = set()
-            while not self.stop.is_set() and self.k.WaitForSingleObject(stop_event, 0) != 0:
+            while not self.stop.is_set() and active():
                 rows = list_processes()
                 parent_map = {pid: parent for pid, parent, _exe in rows}
                 current = {pid for pid, _parent, exe in rows
@@ -1149,21 +1276,11 @@ class Supervisor:
                 final["stopped_at"] = datetime.now().isoformat(timespec="seconds")
                 _write_state(state_file, final)
             self.log("防护已停止，已接入的 Codex 请求恢复直接发送")
-            self.k.CloseHandle(stop_event)
-            self.k.ReleaseMutex(guard)
-            self.k.CloseHandle(guard)
 
 
 def request_stop() -> bool:
     """Ask a running supervisor of this logon session to stop."""
-    k = _kernel()
-    event = k.OpenEventW(0x0002, False, SUPERVISOR_STOP)
-    if not event:
-        return False
-    try:
-        return bool(k.SetEvent(event))
-    finally:
-        k.CloseHandle(event)
+    return hub.signal_stop(SUPERVISOR_STOP)
 
 
 def read_state(state_dir: Path = STATE_DIR) -> dict | None:

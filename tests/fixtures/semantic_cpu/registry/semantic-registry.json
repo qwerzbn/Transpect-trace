@@ -1,0 +1,95 @@
+{
+  "schema": "transpect.protect.semantic-registry/1.0",
+  "documents": [
+    {
+      "doc_id": "tune_qingwu",
+      "version": "synthetic-v1",
+      "sensitivity": "CONFIDENTIAL",
+      "scope": [
+        "synthetic_benchmark"
+      ],
+      "path": "docs/tune_qingwu.txt"
+    },
+    {
+      "doc_id": "tune_dongquan",
+      "version": "synthetic-v1",
+      "sensitivity": "CONFIDENTIAL",
+      "scope": [
+        "synthetic_benchmark"
+      ],
+      "path": "docs/tune_dongquan.txt"
+    },
+    {
+      "doc_id": "tune_yanque",
+      "version": "synthetic-v1",
+      "sensitivity": "CONFIDENTIAL",
+      "scope": [
+        "synthetic_benchmark"
+      ],
+      "path": "docs/tune_yanque.txt"
+    },
+    {
+      "doc_id": "tune_cobalt",
+      "version": "synthetic-v1",
+      "sensitivity": "CONFIDENTIAL",
+      "scope": [
+        "synthetic_benchmark"
+      ],
+      "path": "docs/tune_cobalt.txt"
+    },
+    {
+      "doc_id": "eval_xingcha",
+      "version": "synthetic-v1",
+      "sensitivity": "CONFIDENTIAL",
+      "scope": [
+        "synthetic_benchmark"
+      ],
+      "path": "docs/eval_xingcha.txt"
+    },
+    {
+      "doc_id": "eval_heting",
+      "version": "synthetic-v1",
+      "sensitivity": "CONFIDENTIAL",
+      "scope": [
+        "synthetic_benchmark"
+      ],
+      "path": "docs/eval_heting.txt"
+    },
+    {
+      "doc_id": "eval_landeng",
+      "version": "synthetic-v1",
+      "sensitivity": "CONFIDENTIAL",
+      "scope": [
+        "synthetic_benchmark"
+      ],
+      "path": "docs/eval_landeng.txt"
+    },
+    {
+      "doc_id": "eval_zhulan",
+      "version": "synthetic-v1",
+      "sensitivity": "CONFIDENTIAL",
+      "scope": [
+        "synthetic_benchmark"
+      ],
+      "path": "docs/eval_zhulan.txt"
+    },
+    {
+      "doc_id": "eval_chengshi",
+      "version": "synthetic-v1",
+      "sensitivity": "CONFIDENTIAL",
+      "scope": [
+        "synthetic_benchmark"
+      ],
+      "path": "docs/eval_chengshi.txt"
+    },
+    {
+      "doc_id": "eval_amber",
+      "version": "synthetic-v1",
+      "sensitivity": "CONFIDENTIAL",
+      "scope": [
+        "synthetic_benchmark"
+      ],
+      "path": "docs/eval_amber.txt"
+    }
+  ]
+}

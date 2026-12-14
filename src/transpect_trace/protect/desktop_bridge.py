@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from transpect_trace.guard.detection import inspection_text
 from transpect_trace.guard.policy import GuardDecision
+from transpect_trace.observe.semantics import decoded_tool_arguments, parse_request_json
 from .archive import ArchiveReceipt, EncryptedRequestArchive, MAX_SNAPSHOT_BYTES
 from .content_dlp import ContentDLPEngine, DLPVerdict
 
@@ -77,7 +78,7 @@ def _nested_field_context(value: object) -> str:
     return "\n".join(parts)
 
 
-def _protocol_metadata_view(value: dict) -> dict:
+def _protocol_metadata_view(value: dict, *, decode_turn: bool = False) -> dict:
     """Omit verified Codex-generated IDs/timestamps from the DLP text view.
 
     The encrypted archive keeps the exact serialized body. Only these
@@ -88,16 +89,17 @@ def _protocol_metadata_view(value: dict) -> dict:
     http_shape = ("type" not in value and isinstance(value.get("model"), str)
                   and isinstance(value.get("input"), list)
                   and type(value.get("stream")) is bool)
-    if not (wss_shape or http_shape):
+    verified_shape = wss_shape or http_shape
+    if not verified_shape and not decode_turn:
         return value
     view = value.copy()
     messages = value.get("input")
-    if isinstance(messages, list):
+    if verified_shape and isinstance(messages, list):
         view["input"] = [
             {**item, "id": "<protocol-message-id>"}
             if isinstance(item, dict)
             and item.get("type") == "message"
-            and item.get("role") in {"system", "developer", "user", "assistant"}
+            and item.get("role") in ("system", "developer", "user", "assistant")
             and isinstance(item.get("id"), str)
             and _WIRE_MESSAGE_ID.fullmatch(item["id"])
             else item
@@ -106,34 +108,27 @@ def _protocol_metadata_view(value: dict) -> dict:
     metadata = value.get("client_metadata")
     if isinstance(metadata, dict):
         filtered = metadata.copy()
-        started = metadata.get(_WIRE_START_MS)
+        started = metadata.get(_WIRE_START_MS) if verified_shape else None
         if (isinstance(started, str) and re.fullmatch(r"\d{13}", started)
                 and 1_577_836_800_000 <= int(started) < 4_102_444_800_000):
             filtered[_WIRE_START_MS] = "<protocol-start-ms>"
         elif (type(started) is int and 1_577_836_800_000 <= started < 4_102_444_800_000):
             filtered[_WIRE_START_MS] = "<protocol-start-ms>"
         embedded = metadata.get(_WIRE_TURN_METADATA)
-        if isinstance(embedded, str) and len(embedded) <= 64 * 1024:
-            def unique_object(pairs):
-                result = {}
-                for key, item in pairs:
-                    if key in result:
-                        raise ValueError("duplicate embedded metadata field")
-                    result[key] = item
-                return result
+        if isinstance(embedded, str) and (decode_turn or len(embedded) <= 64 * 1024):
             try:
-                turn = json.loads(embedded, object_pairs_hook=unique_object)
+                turn = parse_request_json(embedded.encode("utf-8"))
             except ValueError:
-                pass
+                pass  # Leave the complete opaque string visible to inspection.
             else:
-                if isinstance(turn, dict):
-                    timestamp = turn.get("turn_started_at_unix_ms")
-                    if (type(timestamp) is int and
-                            1_577_836_800_000 <= timestamp < 4_102_444_800_000):
-                        filtered[_WIRE_TURN_METADATA] = json.dumps(
-                            {**turn, "turn_started_at_unix_ms": "<protocol-start-ms>"},
-                            ensure_ascii=False,
-                        )
+                timestamp = turn.get("turn_started_at_unix_ms")
+                if (verified_shape and len(embedded) <= 64 * 1024 and type(timestamp) is int
+                        and 1_577_836_800_000 <= timestamp < 4_102_444_800_000):
+                    turn["turn_started_at_unix_ms"] = "<protocol-start-ms>"
+                    if not decode_turn:
+                        filtered[_WIRE_TURN_METADATA] = json.dumps(turn, ensure_ascii=False)
+                if decode_turn:
+                    filtered[_WIRE_TURN_METADATA] = turn
         view["client_metadata"] = filtered
     return view
 
@@ -168,8 +163,7 @@ class DesktopDLPBridge:
         self._pending: dict[str, AttachmentApproval] = {}
         self._references: dict[str, _ApprovedReference] = {}
         self._lock = threading.RLock()
-        self._last_prune = datetime.now(timezone.utc)
-        self.archive.prune(now=self._last_prune)
+        self._next_reference_expiry: datetime | None = None
 
     @classmethod
     def from_registration(cls, subject: dict, archive: EncryptedRequestArchive,
@@ -179,16 +173,18 @@ class DesktopDLPBridge:
         return cls(subject, archive, engine, policy_version=policy_version)
 
     def _retention_check(self) -> None:
+        """Expire in-memory approvals only. Disk retention belongs to maintenance."""
         now = datetime.now(timezone.utc)
         with self._lock:
             self._expire_pending_locked(now)
-        if now - self._last_prune >= timedelta(hours=24):
-            self.archive.prune(now=now)
-            with self._lock:
-                cutoff = now - self.archive.retention
-                self._references = {name: entry for name, entry in self._references.items()
-                                    if datetime.fromisoformat(entry.receipt.saved_at) > cutoff}
-            self._last_prune = now
+            if self._next_reference_expiry is not None and now >= self._next_reference_expiry:
+                self._next_reference_expiry = None
+                for name, entry in list(self._references.items()):
+                    expires = datetime.fromisoformat(entry.receipt.saved_at) + self.archive.retention
+                    if expires <= now:
+                        del self._references[name]
+                    elif self._next_reference_expiry is None or expires < self._next_reference_expiry:
+                        self._next_reference_expiry = expires
 
     def _expire_pending_locked(self, now: datetime) -> None:
         cutoff = now - PENDING_APPROVAL_TTL
@@ -223,7 +219,7 @@ class DesktopDLPBridge:
                 or not isinstance(filename, str) or not 1 <= len(filename) <= 255):
             raise ValueError("invalid file reference")
         with self._lock:
-            self._expire_pending_locked(datetime.now(timezone.utc))
+            self._retention_check()
             approval = self._pending.get(approval_id)
             if (approval is None or approval.decision != "ALLOW"
                     or approval.filename != filename
@@ -241,6 +237,9 @@ class DesktopDLPBridge:
             self._pending.pop(approval_id)
             self._references[reference_id] = _ApprovedReference(
                 approval.receipt, filename, self.policy.version)
+            expires = datetime.fromisoformat(stored.saved_at) + self.archive.retention
+            if self._next_reference_expiry is None or expires < self._next_reference_expiry:
+                self._next_reference_expiry = expires
 
     def _inline(self, item: dict) -> DLPVerdict:
         name = item.get("filename")
@@ -366,17 +365,7 @@ class DesktopDLPBridge:
             receipt = self.archive.save("model_request", raw)
             if request.completeness != "complete" or len(raw) > MAX_SNAPSHOT_BYTES:
                 raise ValueError("incomplete request")
-            def no_duplicate_fields(pairs):
-                fields = {}
-                for key, item in pairs:
-                    if key in fields:
-                        raise ValueError("duplicate JSON field")
-                    fields[key] = item
-                return fields
-
-            value = json.loads(raw, object_pairs_hook=no_duplicate_fields)
-            if not isinstance(value, dict):
-                raise ValueError("unsupported model request")
+            value = parse_request_json(raw)
             if request.protocol == "wss" and value.get("type") != "response.create":
                 raise ValueError("unsupported WSS message")
             response = value.get("response", value) if value.get("type") == "response.create" else value
@@ -392,7 +381,14 @@ class DesktopDLPBridge:
             # fields outside `response`; those bytes also cross the wire.
             redacted, attachments = self._attachments(value)
             scored = _protocol_metadata_view(redacted)
-            text = inspection_text(scored) + "\n" + _nested_field_context(scored)
+            arguments = decoded_tool_arguments(value)
+            for original, decoded in arguments.items():
+                cleaned, extra = self._attachments({"arguments": decoded})
+                arguments[original] = cleaned["arguments"]
+                attachments.extend(extra)
+            text = inspection_text(scored, decoded_strings=arguments) + "\n" + _nested_field_context(scored)
+            if arguments:
+                text += "\n" + _nested_field_context(list(arguments.values()))
             verdict = self.dlp.inspect_text(text)
             if verdict.decision != "ALLOW" or any(item.decision != "ALLOW" for item in attachments):
                 reason = "SENSITIVE_OR_UNINSPECTABLE_CONTENT"

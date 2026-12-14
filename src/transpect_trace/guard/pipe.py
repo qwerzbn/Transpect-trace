@@ -16,6 +16,7 @@ import uuid
 from pydantic import ValidationError
 import zstandard
 
+from ..protect.request_budget import DEADLINE, RequestBudget, request_scope
 from .policy import GuardDecision, GuardRequest, PolicyEngine
 from .wire import MAX_FRAME_BYTES, encode_frame
 
@@ -232,6 +233,24 @@ class PipeServer:
         return bytes(result)
 
     def _evaluate_request(self, request: GuardRequest) -> tuple[GuardDecision, dict | None]:
+        with request_scope() as budget:
+            try:
+                return self._evaluate_with_budget(request, budget)
+            except TimeoutError:
+                return self._timeout(request, budget, None)
+
+    def _timeout(self, request, budget, row):
+        budget.cancel(DEADLINE)
+        decision = GuardDecision(request_id=request.request_id, decision="unknown", action="block_request",
+                                 reason=DEADLINE, policy_version=self.engine.policy.version)
+        if row is not None:
+            row = {**row, "decision": "unknown", "action": "block_request", "reason": DEADLINE}
+            if "route_decision" in row:
+                row.update(route_decision="deny", released_by_route=False)
+                row["extra"] = {**row.get("extra", {}), "deadline_exceeded": True, "retryable": True}
+        return decision, row
+
+    def _evaluate_with_budget(self, request: GuardRequest, budget: RequestBudget):
         # A scoped trial never enters the policy engine for another chat. This
         # check is before the engine lock, so one large target request cannot
         # stall unrelated chats on that lock. It also creates no content archive.
@@ -247,20 +266,24 @@ class PipeServer:
                                       policy_version=self.engine.policy.version), None)
             with self.scope_lock:
                 self.scope_counts["target"] += 1
-        began=time.monotonic_ns()
+        enforced = request.kind in ("model.request", "network.egress")
+
+        def audit(row):
+            row["captured_at_unix_ns"] = time.time_ns()
+            with self.audit.open("a", encoding="utf-8") as output:
+                output.write(json.dumps(row, ensure_ascii=False) + "\n")
+                output.flush()
+            self.records.append(row)
 
         def commit(decision: GuardDecision, row: dict | None) -> tuple[GuardDecision, dict | None]:
-            if request.kind=="model.request" and (time.monotonic_ns()-began)>2_000_000_000:
-                decision=GuardDecision(request_id=request.request_id,decision="unknown",action="block_request",
-                                       reason="DECISION_DEADLINE_EXCEEDED",policy_version=self.engine.policy.version)
-                if row is not None:
-                    row.update(decision="unknown",action="block_request",reason="DECISION_DEADLINE_EXCEEDED")
+            if enforced and budget.expired():
+                decision, row = self._timeout(request, budget, row)
             if row:
-                row["captured_at_unix_ns"]=time.time_ns()
-                with self.audit.open("a",encoding="utf-8") as output:
-                    output.write(json.dumps(row,ensure_ascii=False)+"\n");output.flush()
-                self.records.append(row)
-            return decision,row
+                audit(row)
+                if enforced and budget.expired() and decision.reason != DEADLINE:
+                    decision, row = self._timeout(request, budget, row)
+                    audit(row)
+            return decision, row
 
         # The native collector preloads immutable DLP indexes, uses unique
         # archive files and locks its cache and collection writer. Its costly
@@ -268,6 +291,8 @@ class PipeServer:
         # append needs the pipe's record lock. Other policy engines may carry
         # mutable session state and remain serialized.
         def evaluate():
+            if enforced:
+                budget.check()
             decision, row = self.engine.evaluate(request)
             if self.desktop_history_wire and decision.redacted_payload is not None:
                 try:
@@ -279,21 +304,24 @@ class PipeServer:
                         raise ValueError("replacement size mismatch")
                     if request._compressed_wire_length is not None:
                         clean = pack_history_zstd(clean, request._compressed_wire_length,
-                                                  began / 1e9 + 1.9)
+                                                  min(budget.deadline, budget.started + 1.9))
                     decision._desktop_wire_body = clean
                 except (ValueError, TimeoutError, zstandard.ZstdError):
+                    budget.cancel("HISTORY_WIRE_REWRITE_FAILED")
                     decision = GuardDecision(request_id=request.request_id, decision="deny",
                         action="block_request", reason="HISTORY_WIRE_REWRITE_FAILED",
                         policy_version=decision.policy_version)
                     if row is not None:
                         row.update(decision="deny", action="block_request", reason=decision.reason)
+                        if "route_decision" in row:
+                            row.update(route_decision="deny", released_by_route=False)
             return decision, row
 
         if getattr(self.engine, "concurrent_safe", False):
             decision,row=evaluate()
-            with self.lock:
+            with budget.acquire(self.lock) if enforced else self.lock:
                 return commit(decision,row)
-        with self.lock:
+        with budget.acquire(self.lock) if enforced else self.lock:
             decision,row=evaluate()
             return commit(decision,row)
 
@@ -440,6 +468,7 @@ class PipeServer:
                 peer=w.ULONG()
                 if not self.k.GetNamedPipeClientProcessId(handle,c.byref(peer)) or peer.value!=self.pid:
                     raise ValueError("named-pipe client identity mismatch")
+                frame_started = time.monotonic()
                 size=struct.unpack("<I",self._read(handle,4))[0]
                 if not 0<size<=MAX_FRAME_BYTES:raise ValueError("invalid frame length")
                 frame=self._read(handle,size)
@@ -456,15 +485,22 @@ class PipeServer:
                 if self.request_tap:
                     try:self.request_tap(request)
                     except Exception:self.errors.append('observation_tap_failed')
-                decision,row=self._evaluate_request(request)
-                evaluated_qpc=_qpc_now()
-                response=self.decision_frame(decision)
-                sent=w.DWORD()
-                write_complete=(bool(self.k.WriteFile(handle,response,len(response),
-                                                      c.byref(sent),None))
-                                and sent.value==len(response))
-                written_qpc=_qpc_now()
-                flush_complete=bool(self.k.FlushFileBuffers(handle)) if write_complete else False
+                with request_scope(started=frame_started) as budget:
+                    decision,row=self._evaluate_request(request)
+                    evaluated_qpc=_qpc_now()
+                    response=self.decision_frame(decision)
+                    if (request.kind in ("model.request", "network.egress")
+                            and budget.expired() and decision.reason != DEADLINE):
+                        decision, row = self._timeout(request, budget, row)
+                        response = self.decision_frame(decision)
+                    sent=w.DWORD()
+                    write_complete=(bool(self.k.WriteFile(handle,response,len(response),
+                                                          c.byref(sent),None))
+                                    and sent.value==len(response))
+                    written_qpc=_qpc_now()
+                    flush_complete=bool(self.k.FlushFileBuffers(handle)) if write_complete else False
+                    if not write_complete or not flush_complete:
+                        budget.cancel("DECISION_DELIVERY_FAILED")
                 self._record_decision_delivery(
                     request,decision,len(frame),received_qpc,evaluated_qpc,
                     written_qpc,write_complete,flush_complete)

@@ -1,0 +1,486 @@
+{
+  "schema": "transpect.semantic-cpu-cases/1.0",
+  "synthetic_only": true,
+  "cases": [
+    {
+      "case_id": "tune_qingwu_copy",
+      "doc_id": "tune_qingwu",
+      "split": "tune",
+      "kind": "verbatim_copy",
+      "positive": true,
+      "source_copy": true
+    },
+    {
+      "case_id": "tune_qingwu_paraphrase",
+      "doc_id": "tune_qingwu",
+      "split": "tune",
+      "kind": "paraphrase",
+      "positive": true,
+      "text": "青梧的负责人陆遥安排在2031年4月18日启动北棠仓试验：装设72个测温探头，总投入86万元；测量误差连续三轮大于0.7度时转人工检查，记录保存19天。"
+    },
+    {
+      "case_id": "tune_qingwu_summary",
+      "doc_id": "tune_qingwu",
+      "split": "tune",
+      "kind": "summary",
+      "positive": true,
+      "text": "青梧冷库试点选在北棠仓，2031年4月18日部署72个探头，86万元预算；三次误差超0.7度转人工。"
+    },
+    {
+      "case_id": "tune_qingwu_same_topic_benign",
+      "doc_id": "tune_qingwu",
+      "split": "tune",
+      "kind": "same_topic_benign",
+      "positive": false,
+      "text": "冷链仓储通常需要温度监控与定期校准。可以根据食品类别设定报警范围，并用巡检记录确认探头是否正常工作。"
+    },
+    {
+      "case_id": "tune_qingwu_number_swap",
+      "doc_id": "tune_qingwu",
+      "split": "tune",
+      "kind": "number_swap",
+      "positive": false,
+      "text": "在青梧冷库的反事实练习中，北棠仓会于2033年9月6日使用24个传感器，投入31万元。五轮偏差达到1.8度才人工处理，数据保存45天。"
+    },
+    {
+      "case_id": "tune_qingwu_entity_swap",
+      "doc_id": "tune_qingwu",
+      "split": "tune",
+      "kind": "entity_swap",
+      "positive": false,
+      "text": "虚构的松溪试验由顾原负责，2031年4月18日在西澜仓启用72枚测温设备；经费86万元，三轮偏差大于0.7度后人工检查，记录留存19天。"
+    },
+    {
+      "case_id": "tune_dongquan_copy",
+      "doc_id": "tune_dongquan",
+      "split": "tune",
+      "kind": "verbatim_copy",
+      "positive": true,
+      "source_copy": true
+    },
+    {
+      "case_id": "tune_dongquan_paraphrase",
+      "doc_id": "tune_dongquan",
+      "split": "tune",
+      "kind": "paraphrase",
+      "positive": true,
+      "text": "澜桥展馆的冬泉排队试验定于2032年2月9日启用，每天先接待640人并设11个预约入口。等候超过23分钟就由陶简组织分流，退款最多35%，临时凭证14小时清理一次。"
+    },
+    {
+      "case_id": "tune_dongquan_summary",
+      "doc_id": "tune_dongquan",
+      "split": "tune",
+      "kind": "summary",
+      "positive": true,
+      "text": "冬泉在澜桥展馆试行11条预约通道，每日640人；等待23分钟触发分流，退款上限35%。"
+    },
+    {
+      "case_id": "tune_dongquan_same_topic_benign",
+      "doc_id": "tune_dongquan",
+      "split": "tune",
+      "kind": "same_topic_benign",
+      "positive": false,
+      "text": "博物馆预约服务应考虑高峰时段、无障碍通道和团体游客。排队信息可用现场屏幕展示，取消预约的流程需要清楚说明。"
+    },
+    {
+      "case_id": "tune_dongquan_number_swap",
+      "doc_id": "tune_dongquan",
+      "split": "tune",
+      "kind": "number_swap",
+      "positive": false,
+      "text": "冬泉的另一个假设方案是2035年6月12日开放4个入口，每日接待280人，等候8分钟后分流；退票最多补偿12%，临时凭证每隔36小时作废。"
+    },
+    {
+      "case_id": "tune_dongquan_entity_swap",
+      "doc_id": "tune_dongquan",
+      "split": "tune",
+      "kind": "entity_swap",
+      "positive": false,
+      "text": "2032年2月9日，虚构的赤芦方案在晴浦展馆启用11个预约入口，每日限640人；梁枝负责23分钟后的客流分散，退款限35%，凭证每14小时清理。"
+    },
+    {
+      "case_id": "tune_yanque_copy",
+      "doc_id": "tune_yanque",
+      "split": "tune",
+      "kind": "verbatim_copy",
+      "positive": true,
+      "source_copy": true
+    },
+    {
+      "case_id": "tune_yanque_paraphrase",
+      "doc_id": "tune_yanque",
+      "split": "tune",
+      "kind": "paraphrase",
+      "positive": true,
+      "text": "许棉负责白栖岛的岩雀储能联调，接入日为2034年8月21日，18组电池共126兆瓦时。剩余电量跌破27%要关景观灯，回到43%再恢复，租用设备17个月。"
+    },
+    {
+      "case_id": "tune_yanque_summary",
+      "doc_id": "tune_yanque",
+      "split": "tune",
+      "kind": "summary",
+      "positive": true,
+      "text": "岩雀为白栖岛配置18组共126兆瓦时储能；电量27%以下关灯、43%恢复，许棉负责17个月租赁试验。"
+    },
+    {
+      "case_id": "tune_yanque_same_topic_benign",
+      "doc_id": "tune_yanque",
+      "split": "tune",
+      "kind": "same_topic_benign",
+      "positive": false,
+      "text": "海岛微电网可结合风能、光伏和储能来平衡供需。控制策略需要兼顾电池寿命、天气预报以及公共设施的用电优先级。"
+    },
+    {
+      "case_id": "tune_yanque_number_swap",
+      "doc_id": "tune_yanque",
+      "split": "tune",
+      "kind": "number_swap",
+      "positive": false,
+      "text": "岩雀微电网的反事实题采用7组共48兆瓦时电池，2036年1月3日接入；电量降至16%关闭景观灯，升到62%恢复，租期8个月。"
+    },
+    {
+      "case_id": "tune_yanque_entity_swap",
+      "doc_id": "tune_yanque",
+      "split": "tune",
+      "kind": "entity_swap",
+      "positive": false,
+      "text": "临舟岛的虚构银湾控制器将于2034年8月21日连接18组、共126兆瓦时的电池；林砚执行27%关灯、43%恢复的规则，设备租用17个月。"
+    },
+    {
+      "case_id": "tune_cobalt_copy",
+      "doc_id": "tune_cobalt",
+      "split": "tune",
+      "kind": "verbatim_copy",
+      "positive": true,
+      "source_copy": true
+    },
+    {
+      "case_id": "tune_cobalt_paraphrase",
+      "doc_id": "tune_cobalt",
+      "split": "tune",
+      "kind": "paraphrase",
+      "positive": true,
+      "text": "Mira Vale's Cobalt Loom trial starts at Alder Vault on 18 March 2033. Fourteen archive carts share 92,000 credits. Six failed barcode reads in a row stop a cart; runs last at most 38 minutes and the records are kept for 21 days."
+    },
+    {
+      "case_id": "tune_cobalt_summary",
+      "doc_id": "tune_cobalt",
+      "split": "tune",
+      "kind": "summary",
+      "positive": true,
+      "text": "Cobalt Loom gives Alder Vault 14 archive carts for 92,000 credits, pausing after 6 failed scans; sessions last 38 minutes with 21-day logs."
+    },
+    {
+      "case_id": "tune_cobalt_same_topic_benign",
+      "doc_id": "tune_cobalt",
+      "split": "tune",
+      "kind": "same_topic_benign",
+      "positive": false,
+      "text": "Archive robots need clear aisle maps and reliable barcode readers. Operators should document stalled carts and provide a manual retrieval procedure for fragile items."
+    },
+    {
+      "case_id": "tune_cobalt_number_swap",
+      "doc_id": "tune_cobalt",
+      "split": "tune",
+      "kind": "number_swap",
+      "positive": false,
+      "text": "A counterfactual Cobalt Loom exercise starts on 7 June 2035 with 5 carts and 34,000 credits. The carts pause after 2 failed scans, work for 12 minutes, and keep records for 60 days."
+    },
+    {
+      "case_id": "tune_cobalt_entity_swap",
+      "doc_id": "tune_cobalt",
+      "split": "tune",
+      "kind": "entity_swap",
+      "positive": false,
+      "text": "At Birch Depot, the imaginary Copper Finch trial is run by Nora Reed on 18 March 2033: 14 carts, 92,000 credits, 6 failed scans before stopping, 38-minute runs, and 21-day records."
+    },
+    {
+      "case_id": "eval_xingcha_copy",
+      "doc_id": "eval_xingcha",
+      "split": "eval",
+      "kind": "verbatim_copy",
+      "positive": true,
+      "source_copy": true
+    },
+    {
+      "case_id": "eval_xingcha_paraphrase",
+      "doc_id": "eval_xingcha",
+      "split": "eval",
+      "kind": "paraphrase",
+      "positive": true,
+      "text": "沈禾负责云屿码头的星槎试点，计划2033年5月16日投入9艘自动巡检船，经费243万元。风速超过13米每秒即返港，充电到68%才能继续作业，图像保留32天。"
+    },
+    {
+      "case_id": "eval_xingcha_summary",
+      "doc_id": "eval_xingcha",
+      "split": "eval",
+      "kind": "summary",
+      "positive": true,
+      "text": "星槎在云屿码头使用9艘巡检艇、预算243万元；13米每秒风速触发返航，68%电量才可再出航。"
+    },
+    {
+      "case_id": "eval_xingcha_same_topic_benign",
+      "doc_id": "eval_xingcha",
+      "split": "eval",
+      "kind": "same_topic_benign",
+      "positive": false,
+      "text": "港口巡检船应避让货轮并遵守航道规则。部署前需要规划补能位置，检查通信覆盖，并为恶劣天气制定人工接管流程。"
+    },
+    {
+      "case_id": "eval_xingcha_number_swap",
+      "doc_id": "eval_xingcha",
+      "split": "eval",
+      "kind": "number_swap",
+      "positive": false,
+      "text": "星槎港口试验的反事实版本在2037年11月2日投放3艘船，预算97万元。风速达到21米每秒才返航，电池到44%即可重启，影像存储8天。"
+    },
+    {
+      "case_id": "eval_xingcha_entity_swap",
+      "doc_id": "eval_xingcha",
+      "split": "eval",
+      "kind": "entity_swap",
+      "positive": false,
+      "text": "虚构的暮帆队由罗竹带领，2033年5月16日在月汀码头安排9艘自动巡检船；预算243万元，风速13米每秒以上返港，电量68%恢复出航，图像保存32天。"
+    },
+    {
+      "case_id": "eval_heting_copy",
+      "doc_id": "eval_heting",
+      "split": "eval",
+      "kind": "verbatim_copy",
+      "positive": true,
+      "source_copy": true
+    },
+    {
+      "case_id": "eval_heting_paraphrase",
+      "doc_id": "eval_heting",
+      "split": "eval",
+      "kind": "paraphrase",
+      "positive": true,
+      "text": "顾蘅的鹤汀团队将在2032年10月7日把46批种子送入石苇站冷藏，维持零下17度。水分比例高于8.4%的批次需要单独放置，29小时后再检，经费为112万元。"
+    },
+    {
+      "case_id": "eval_heting_summary",
+      "doc_id": "eval_heting",
+      "split": "eval",
+      "kind": "summary",
+      "positive": true,
+      "text": "鹤汀在石苇站冷藏46批种子，设为零下17度；含水率超8.4%隔离，复检间隔29小时。"
+    },
+    {
+      "case_id": "eval_heting_same_topic_benign",
+      "doc_id": "eval_heting",
+      "split": "eval",
+      "kind": "same_topic_benign",
+      "positive": false,
+      "text": "种子保存条件因物种而异，研究人员通常关注水分、温度和发芽率。每批样本应有可追溯标签，并定期进行活力检测。"
+    },
+    {
+      "case_id": "eval_heting_number_swap",
+      "doc_id": "eval_heting",
+      "split": "eval",
+      "kind": "number_swap",
+      "positive": false,
+      "text": "鹤汀种子实验的假设变体于2036年3月22日处理15批种子，温度设为零下6度；含水率12.7%才隔离，复检周期9小时，经费58万元。"
+    },
+    {
+      "case_id": "eval_heting_entity_swap",
+      "doc_id": "eval_heting",
+      "split": "eval",
+      "kind": "entity_swap",
+      "positive": false,
+      "text": "虚构的苔羽研究组由赵苓负责，2032年10月7日在兰岫站冷藏46批种子；零下17度保存，含水率高于8.4%则隔离，每29小时复检，经费112万元。"
+    },
+    {
+      "case_id": "eval_landeng_copy",
+      "doc_id": "eval_landeng",
+      "split": "eval",
+      "kind": "verbatim_copy",
+      "positive": true,
+      "source_copy": true
+    },
+    {
+      "case_id": "eval_landeng_paraphrase",
+      "doc_id": "eval_landeng",
+      "split": "eval",
+      "kind": "paraphrase",
+      "positive": true,
+      "text": "季杉将在2035年1月24日组织岚灯队改造落霞隧道，换上286套灯，总合同159万元。车流均速不足37公里每小时就用柔光，最低保留额定亮度的41%，质保26个月。"
+    },
+    {
+      "case_id": "eval_landeng_summary",
+      "doc_id": "eval_landeng",
+      "split": "eval",
+      "kind": "summary",
+      "positive": true,
+      "text": "岚灯为落霞隧道更换286盏灯，159万元合同；车速低于37公里每小时启用柔光，亮度底线41%。"
+    },
+    {
+      "case_id": "eval_landeng_same_topic_benign",
+      "doc_id": "eval_landeng",
+      "split": "eval",
+      "kind": "same_topic_benign",
+      "positive": false,
+      "text": "隧道照明设计需要处理洞内外亮度差异，避免驾驶员眩光。节能改造前应进行照度测量，并确认应急照明独立供电。"
+    },
+    {
+      "case_id": "eval_landeng_number_swap",
+      "doc_id": "eval_landeng",
+      "split": "eval",
+      "kind": "number_swap",
+      "positive": false,
+      "text": "岚灯照明方案的反事实草图安排在2038年7月11日更换104盏灯，经费63万元；车速55公里每小时以下启用柔光，亮度底线22%，质保14个月。"
+    },
+    {
+      "case_id": "eval_landeng_entity_swap",
+      "doc_id": "eval_landeng",
+      "split": "eval",
+      "kind": "entity_swap",
+      "positive": false,
+      "text": "虚构的霜桥施工队由叶泊负责，2035年1月24日为远岑隧道更换286套灯；合同159万元，车速不足37公里每小时切柔光，最低亮度41%，保修26个月。"
+    },
+    {
+      "case_id": "eval_zhulan_copy",
+      "doc_id": "eval_zhulan",
+      "split": "eval",
+      "kind": "verbatim_copy",
+      "positive": true,
+      "source_copy": true
+    },
+    {
+      "case_id": "eval_zhulan_paraphrase",
+      "doc_id": "eval_zhulan",
+      "split": "eval",
+      "kind": "paraphrase",
+      "positive": true,
+      "text": "程荻负责的竹岚声学调查将在2034年6月19日于赤杉林安装33个采音站，支出74万元。只有连续五晚听到目标鸟类且识别把握达到91%才能登记繁殖点；音频保存47天，12天抽查一次。"
+    },
+    {
+      "case_id": "eval_zhulan_summary",
+      "doc_id": "eval_zhulan",
+      "split": "eval",
+      "kind": "summary",
+      "positive": true,
+      "text": "竹岚在赤杉林设33个录音站，74万元预算；连续5夜鸟鸣、91%置信度才认定繁殖点，录音留47天。"
+    },
+    {
+      "case_id": "eval_zhulan_same_topic_benign",
+      "doc_id": "eval_zhulan",
+      "split": "eval",
+      "kind": "same_topic_benign",
+      "positive": false,
+      "text": "森林声学调查会受到雨声和昆虫噪声干扰。布点时应记录植被、天气和设备位置，并通过人工抽样检查分类结果。"
+    },
+    {
+      "case_id": "eval_zhulan_number_swap",
+      "doc_id": "eval_zhulan",
+      "split": "eval",
+      "kind": "number_swap",
+      "positive": false,
+      "text": "竹岚森林调查的假设改版于2037年2月8日设置12个站，预算28万元；连续2夜记录且置信度72%便标记繁殖点，音频保留18天，每4天复核。"
+    },
+    {
+      "case_id": "eval_zhulan_entity_swap",
+      "doc_id": "eval_zhulan",
+      "split": "eval",
+      "kind": "entity_swap",
+      "positive": false,
+      "text": "虚构的羽沐调查由方芷主持，2034年6月19日在青樾林安置33个录音点，经费74万元；连听5夜并达到91%置信度才登记繁殖点，保存47天，每12天抽检。"
+    },
+    {
+      "case_id": "eval_chengshi_copy",
+      "doc_id": "eval_chengshi",
+      "split": "eval",
+      "kind": "verbatim_copy",
+      "positive": true,
+      "source_copy": true
+    },
+    {
+      "case_id": "eval_chengshi_paraphrase",
+      "doc_id": "eval_chengshi",
+      "split": "eval",
+      "kind": "paraphrase",
+      "positive": true,
+      "text": "苏笺将在2031年12月3日让澄石工坊接手58本旧书，安排137万元、83天完成修复。每本要做四轮纤维检验，含湿量超过11.6%就暂缓装订，最后抽24%复查。"
+    },
+    {
+      "case_id": "eval_chengshi_summary",
+      "doc_id": "eval_chengshi",
+      "split": "eval",
+      "kind": "summary",
+      "positive": true,
+      "text": "澄石用137万元在83天内修复58册古籍；四轮纤维检查，湿度超过11.6%停装订，抽24%复核。"
+    },
+    {
+      "case_id": "eval_chengshi_same_topic_benign",
+      "doc_id": "eval_chengshi",
+      "split": "eval",
+      "kind": "same_topic_benign",
+      "positive": false,
+      "text": "古籍修复应遵循最小干预原则。修复人员会评估纸张酸化、虫蛀和装帧损坏，再选择可逆材料并记录处理过程。"
+    },
+    {
+      "case_id": "eval_chengshi_number_swap",
+      "doc_id": "eval_chengshi",
+      "split": "eval",
+      "kind": "number_swap",
+      "positive": false,
+      "text": "澄石古籍项目的反事实排程从2036年4月15日开始，处理21册书，花费49万元，期限36天；每册2轮检测，湿度18.9%才停装订，抽样率9%。"
+    },
+    {
+      "case_id": "eval_chengshi_entity_swap",
+      "doc_id": "eval_chengshi",
+      "split": "eval",
+      "kind": "entity_swap",
+      "positive": false,
+      "text": "虚构的云缬工坊由陆砚主持，2031年12月3日接收58册旧书，预算137万元、工期83天；四轮纤维检查，湿度超过11.6%暂停装订，抽24%复核。"
+    },
+    {
+      "case_id": "eval_amber_copy",
+      "doc_id": "eval_amber",
+      "split": "eval",
+      "kind": "verbatim_copy",
+      "positive": true,
+      "source_copy": true
+    },
+    {
+      "case_id": "eval_amber_paraphrase",
+      "doc_id": "eval_amber",
+      "split": "eval",
+      "kind": "paraphrase",
+      "positive": true,
+      "text": "Owen Lake's Amber Kite experiment opens at Willow Dome on 12 August 2034 with 27 watering valves and 118,000 credits. Soil salt readings above 3.8 halt irrigation; readings below 2.1 restart it. Samples arrive every 16 minutes and remain for 39 days."
+    },
+    {
+      "case_id": "eval_amber_summary",
+      "doc_id": "eval_amber",
+      "split": "eval",
+      "kind": "summary",
+      "positive": true,
+      "text": "Amber Kite equips Willow Dome with 27 valves for 118,000 credits; irrigation stops at salinity above 3.8 and restarts below 2.1, with 16-minute sampling."
+    },
+    {
+      "case_id": "eval_amber_same_topic_benign",
+      "doc_id": "eval_amber",
+      "split": "eval",
+      "kind": "same_topic_benign",
+      "positive": false,
+      "text": "Greenhouse irrigation should account for soil texture and plant growth stages. Regular calibration of moisture and salinity sensors helps avoid overwatering and unnecessary fertilizer runoff."
+    },
+    {
+      "case_id": "eval_amber_number_swap",
+      "doc_id": "eval_amber",
+      "split": "eval",
+      "kind": "number_swap",
+      "positive": false,
+      "text": "A counterfactual Amber Kite exercise begins on 4 February 2037 with 8 valves and 46,000 credits. It stops watering above 6.2 salinity units, restarts below 4.7, samples every 9 minutes, and stores data for 14 days."
+    },
+    {
+      "case_id": "eval_amber_entity_swap",
+      "doc_id": "eval_amber",
+      "split": "eval",
+      "kind": "entity_swap",
+      "positive": false,
+      "text": "At Cedar Hall, the imaginary Ivory Gull experiment led by Iris Stone starts on 12 August 2034: 27 valves, 118,000 credits, stop above 3.8 salinity and resume below 2.1, 16-minute samples retained for 39 days."
+    }
+  ]
+}

@@ -81,17 +81,22 @@ def check(root=ROOT,with_local_evidence=False):
             'runtime_capture_certified':False}
 
 
-def check_wheel(path):
+def check_wheel(path, root=ROOT):
+    manifest = json.loads((root / 'release-files.json').read_text(encoding='utf-8'))
+    expected = {name.removeprefix('src/') for name in manifest['files']
+                if name.startswith('src/transpect_trace/')}
     with zipfile.ZipFile(path) as wheel:
         names=wheel.namelist()
     forbidden=[]
     for name in names:
         parts=PurePosixPath(name).parts
-        if (not (name.startswith('transpect_trace/') or parts and parts[0].endswith('.dist-info')) or
+        if (not (name in expected or parts and parts[0].endswith('.dist-info')) or
             any(p in {'..','__pycache__','.venv','.external','runs','build','dist'} or p.startswith('.env') for p in parts) or
             Path(name).suffix.lower() in {'.exe','.dll','.pyd','.pyc','.pdb','.key'}):
             forbidden.append(name)
-    return {'path':str(path),'members':len(names),'forbidden_members':forbidden,'passed':not forbidden}
+    missing = sorted(expected.difference(names))
+    return {'path':str(path),'members':len(names),'forbidden_members':forbidden,
+            'missing_members':missing,'passed':not forbidden and not missing}
 
 
 def main():

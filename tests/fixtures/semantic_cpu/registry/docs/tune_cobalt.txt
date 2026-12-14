@@ -1,0 +1,1 @@
+Cobalt Loom is a fictional archive robot trial at Alder Vault. On 18 March 2033, Mira Vale will deploy 14 carts with a total budget of 92,000 credits. A cart pauses after 6 consecutive barcode failures. Each session is limited to 38 minutes, and logs are retained for 21 days.

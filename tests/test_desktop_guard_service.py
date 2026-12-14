@@ -1,6 +1,8 @@
 """Production desktop guard: pins, local build, discovery helpers, decision log."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+import importlib.util
 import json
 from pathlib import Path
 import struct
@@ -9,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from transpect_trace.guard import desktop_service as svc
+from transpect_trace.guard import hub
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -340,3 +343,102 @@ def test_backup_keeps_the_newest_three_supported_backends(tmp_path):
         folder = tmp_path / "state" / "backends" / name
         assert (folder / "codex.exe").read_bytes() == b"MZ backend"
         assert "_path" not in json.loads((folder / "pin.json").read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def desktop_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(svc, "_kernel", lambda: None)
+    monkeypatch.setattr(svc, "STATE_DIR", tmp_path / "desktop-guard")
+    monkeypatch.setattr(hub, "STATE_DIR", tmp_path / "guard-hub")
+    monkeypatch.setattr(hub, "mutex_running", lambda _: True)
+    supervisor = svc.Supervisor(state_dir=svc.STATE_DIR, log=lambda _: None)
+    sha, pin = next(iter(supervisor.pins.items()))
+    row = svc.BackendStatus(42, 9, state="PROTECTED", version=pin["codex_desktop_version"],
+                            binary_sha256=sha, attached_at=datetime.now().isoformat(timespec="seconds"))
+    supervisor.backends[(42, 9)] = row
+    return supervisor, row
+
+
+def test_codex_controller_ready_means_only_model_path_is_verified(desktop_snapshot):
+    supervisor, row = desktop_snapshot
+    state = supervisor.state()
+    assert state["coverage"]["ready"] and not state["egress"]["ready"]
+    backend = state["backends"][0]
+    assert backend["state"] == "HOOK_READY_LIMITED"
+    assert backend["model_verified"] and backend["binary_sha256"] == row.binary_sha256
+    snapshot = hub.service_snapshot("codex", state, running=True)
+    assert snapshot["status"] == "HOOK_READY_LIMITED"
+    assert snapshot["processes"][0]["attached"]
+    # Emitting a public snapshot neither changes the lab protocol nor aliases the live row.
+    assert row.state == "PROTECTED"
+    row.state = "EXITED"
+    assert not supervisor.state()["coverage"]["ready"]
+    assert backend["state"] == "HOOK_READY_LIMITED"
+
+
+@pytest.mark.parametrize("change", [{"binary_sha256": "0" * 64}, {"version": "other"},
+                                    {"attached_at": ""}, {"state": "STARTING"}, {"state": "FAILED"}])
+def test_codex_rejects_unverified_backend_even_with_verified_peer(desktop_snapshot, change):
+    supervisor, row = desktop_snapshot
+    peer = svc.BackendStatus(**{**vars(row), "pid": 43, **change})
+    supervisor.backends[(43, 9)] = peer
+    state = supervisor.state()
+    assert [r["model_verified"] for r in state["backends"]] == [True, False]
+    assert not state["coverage"]["ready"] and not state["egress"]["ready"]
+    assert all(r["state"] != "PROTECTED" for r in state["backends"])
+
+
+def test_codex_identity_is_recorded_before_controller_reports_ready(desktop_snapshot, monkeypatch):
+    supervisor, row = desktop_snapshot
+    supervisor.backends.clear()
+    supervisor.user_sid, supervisor.engine, supervisor.results = "sid", object(), {}
+    supervisor.dlls[row.binary_sha256] = Path("mock.dll")
+    monkeypatch.setattr(svc, "process_details", lambda pid: {
+        "pid": pid, "creation_filetime": 7, "image_path": "backend",
+        "command_line": "mock", "user_sid": "sid"})
+    monkeypatch.setattr(svc, "is_local_app_server", lambda _: True)
+    monkeypatch.setattr(supervisor.hashes, "sha256", lambda _: row.binary_sha256)
+    monkeypatch.setattr(svc, "BackendController", lambda *args: SimpleNamespace(start=lambda: None))
+    supervisor._consider(43)
+    backend = supervisor.state()["backends"][0]
+    assert backend["binary_sha256"] == row.binary_sha256 and backend["version"] == row.version
+    assert backend["state"] == "STARTING" and not backend["attached_at"] and not backend["model_verified"]
+
+
+@pytest.fixture
+def desktop_launcher(desktop_snapshot, monkeypatch):
+    supervisor, _ = desktop_snapshot
+    hub.atomic_json(svc.STATE_DIR / "state.json", supervisor.state())
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("desktop_guard_launcher_test", ROOT / "scripts/desktop_guard.py")
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    monkeypatch.setattr(launcher, "subprocess", SimpleNamespace(run=lambda *a, **k: pytest.fail("unexpected task")))
+    monkeypatch.setattr(svc, "Supervisor", lambda **k: pytest.fail("unexpected supervisor"))
+    return launcher
+
+
+def test_single_client_entry_points_cannot_reactivate_disabled_codex(desktop_launcher, monkeypatch, capsys):
+    hub.set_service_enabled("codex", False)
+    monkeypatch.setattr(hub, "mutex_running", lambda _: False)
+    assert desktop_launcher.start(background=False) == 2
+    assert desktop_launcher.install() == 2
+    assert desktop_launcher.status() == 1
+    assert "DISABLED" in capsys.readouterr().out and not hub.service_enabled("codex")
+
+
+def test_codex_single_client_cli_and_login_respect_limited_and_stale_state(desktop_launcher, capsys):
+    assert desktop_launcher.status() == 0
+    text = capsys.readouterr().out
+    assert "HOOK_READY_LIMITED" in text and "工具出口未独立验收" in text
+    assert "PROTECTED" not in text and "接入于" in text
+    assert desktop_launcher.install() == 2
+    path = svc.STATE_DIR / "state.json"
+    state = hub.read_json(path)
+    state["updated_at"] = (datetime.now() - timedelta(minutes=2)).isoformat()
+    state["backends"][0]["state"] = "PROTECTED"
+    hub.atomic_json(path, state)
+    assert desktop_launcher.status() == 1
+    text = capsys.readouterr().out
+    assert "STALE" in text and "PROTECTED" not in text and "接入于" not in text
+    assert desktop_launcher.install() == 2

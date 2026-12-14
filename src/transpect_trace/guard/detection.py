@@ -44,7 +44,7 @@ def checked_text(text: str) -> str:
     return text
 
 
-def inspection_text(value) -> str:
+def inspection_text(value, *, decoded_strings: dict[str, dict | list] | None = None) -> str:
     """Flatten key/value context and decode bounded JSON embedded in strings."""
     stack = [(value, 0)]
     parts = []
@@ -62,10 +62,13 @@ def inspection_text(value) -> str:
                 raise ValueError('expanded inspection budget exceeded')
             candidate = item.strip().removeprefix('\ufeff')
             if candidate.startswith(('{', '[')):
-                try:
-                    parsed = json.loads(candidate)
-                except (ValueError, TypeError):
-                    continue  # Raw logs are still inspected, even when not JSON.
+                if decoded_strings is not None and item in decoded_strings:
+                    parsed = decoded_strings[item]
+                else:
+                    try:
+                        parsed = json.loads(candidate)
+                    except (ValueError, TypeError):
+                        continue  # Raw logs are still inspected, even when not JSON.
                 if isinstance(parsed, (dict, list)):
                     if depth >= MAX_EMBEDDED_JSON_DEPTH:
                         raise ValueError('embedded JSON depth exceeded')

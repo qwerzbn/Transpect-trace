@@ -6,6 +6,7 @@ content.  Scores are deterministic decision weights, not leak probabilities.
 from __future__ import annotations
 
 import base64
+from bisect import bisect_right
 import binascii
 import hashlib
 import hmac
@@ -17,19 +18,62 @@ from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
 from io import StringIO
-from typing import Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Callable, Iterable, Mapping
 from urllib.parse import unquote
+
+from .request_budget import clamp_deadline
+
+if TYPE_CHECKING:
+    from .detection import ContentIndex
+    from .semantic_runtime import SemanticRuntime
+    from .window_cache import TextChunk, WindowEvidenceCache
 
 
 MAX_TEXT_BYTES = 16 * 1024 * 1024
 INSPECTION_SECONDS = 1.25
 BLOCK_THRESHOLD = 0.80
 REVIEW_THRESHOLD = 0.50
+RULE_VERSION = "content-dlp-rules/6"
+NORM_VERSION = "content-dlp-norm/2"
+_HAS_NORM_DIFF = "__HAS_NORM_DIFF__"
+_ASSIGN_DELIM = "__ASSIGN_DELIM__"
+_ASSIGN_KEYWORD = "__ASSIGN_KEYWORD__"
+_ASSIGN_KEYWORDS = ("key", "secret", "token", "password", "passwd", "credential")
 _VERDICT_REASONS = {
     "ALLOW": "REQUIRED_CHECKS_COMPLETE",
     "REVIEW": "AMBIGUOUS_CONTENT",
     "BLOCK": "MATCHED_SENSITIVE_CONTENT",
 }
+
+# Rules that cannot match across a newline boundary. Safe to evaluate and cache
+# per newline-aligned window with +/-128-char context halos.
+_BOUNDED_LOCAL_RULES = frozenset({
+    "AWS_ACCESS_KEY",
+    "PRIVATE_KEY",
+    "GITHUB_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "SK_API_KEY",
+    "SLACK_TOKEN",
+    "GOOGLE_API_KEY",
+    "ALIYUN_ACCESS_KEY",
+    "TENCENT_SECRET_ID",
+    "STRIPE_SECRET_KEY",
+    "JWT",
+    "URL_PASSWORD",
+})
+
+# Cross-line rules containing `\s` that may span newline boundaries. Always
+# evaluated against complete views (gated by the union of cached witnesses).
+_FULL_TEXT_RULES = frozenset({
+    # PII carries row/column provenance. A cached window has no stable row
+    # number after edits to preceding paragraphs. Use the full witness view.
+    "US_SSN", "CN_ID", "PAYMENT_CARD", "CN_PASSPORT", "CN_PHONE", "EMAIL",
+    "BEARER_TOKEN",
+    "ASSIGNED_SECRET",
+    "CN_NAME",
+    "CN_ADDRESS",
+})
 
 _EDM_TOKEN = re.compile(r"[A-Za-z0-9_@.+-]{2,128}|[㐀-鿿]{2,128}")
 _CHINESE_RUN = re.compile(r"[㐀-鿿]+")
@@ -47,20 +91,60 @@ class DLPVerdict:
     # per-category or per-rule action without re-running inspection. Metadata
     # only: no matched content appears here.
     evidence: tuple[tuple[str, str, float], ...] = ()
+    timed_out: bool = False
+    record_signals: tuple[_Finding, ...] = field(default=(), repr=False)
+
+    def scores_for(self, acted: Iterable[tuple[str, str, float]]) -> dict[str, float]:
+        """Reapply policy filters without losing the original record boundaries."""
+        return _record_scores(tuple(acted), self.record_signals)
+
+    @property
+    def inspection_failure(self) -> str | None:
+        """Keep incomplete inspections separate from policy findings."""
+        if self.timed_out or self.reason == "DECISION_DEADLINE_EXCEEDED":
+            return "DECISION_DEADLINE_EXCEEDED"
+        if self.reason in {"INSPECTION_FAILED", "TEXT_UNINSPECTABLE", "FILE_UNINSPECTABLE"}:
+            return self.reason
+        if "INSPECTION_ERROR" in self.categories:
+            return "INSPECTION_FAILED"
+        return None
+
+    @classmethod
+    def failed(cls, *, timed_out: bool = False) -> DLPVerdict:
+        # Keep the existing low-level rule ID for report and hook consumers.
+        return cls("BLOCK", "INSPECTION_FAILED", ("INSPECTION_FAILED",), ("INSPECTION_ERROR",),
+                   {"INSPECTION_ERROR": 1.0}, (("INSPECTION_ERROR", "INSPECTION_FAILED", 1.0),),
+                   timed_out=timed_out)
 
     @classmethod
     def from_findings(cls, findings: Iterable[_Finding]) -> DLPVerdict:
         """Reduce repeated findings to their strongest weight before policy scoring."""
         weights: dict[tuple[str, str], float] = {}
+        signals: dict[tuple, _Finding] = {}
         for finding in findings:
+            if finding.record is not None:
+                identity = (finding.record, finding.rule_id, finding.edm)
+                if identity not in signals or finding.score > signals[identity].score:
+                    signals[identity] = finding
             key = finding.category, finding.rule_id
             weights[key] = max(finding.score, weights.get(key, finding.score))
         evidence = tuple((category, rule, round(weight, 4))
                          for (category, rule), weight in sorted(weights.items()))
-        scores = fuse(evidence)
+        records = tuple(signals.values())
+        scores = _record_scores(evidence, records)
         decision = decide(max(scores.values(), default=0.0))
         rules = tuple(sorted({rule for _, rule, _ in evidence}))
-        return cls(decision, _VERDICT_REASONS[decision], rules, tuple(sorted(scores)), scores, evidence)
+        return cls(decision, _VERDICT_REASONS[decision], rules, tuple(sorted(scores)), scores, evidence,
+                   record_signals=records)
+
+
+def inspect_safely(detector: Callable[..., DLPVerdict], *args, **kwargs) -> DLPVerdict:
+    """Turn raised backend errors into closed decisions without leaking exception text."""
+    try:
+        verdict = detector(*args, **kwargs)
+    except Exception as error:
+        return DLPVerdict.failed(timed_out=isinstance(error, TimeoutError))
+    return verdict if isinstance(verdict, DLPVerdict) else DLPVerdict.failed()
 
 
 @dataclass(frozen=True)
@@ -68,6 +152,41 @@ class _Finding:
     category: str
     rule_id: str
     score: float
+    record: tuple[int, int] | None = None
+    span: tuple[int, int] | None = None
+    edm: tuple[bytes, bytes, bytes] | None = field(default=None, repr=False)
+
+
+# A row, object, or sentence boundary is stronger than physical text chunking.
+_RECORD_END = re.compile(r"\r\n|[\n\r\u2028\u2029。！？；;{}]|]\s*,\s*\[")
+
+
+def _breaks(text: str, deadline: float) -> list[int]:
+    offsets = []
+    for index, match in enumerate(_RECORD_END.finditer(text)):
+        if not index % 4096 and time.monotonic() > deadline:
+            raise TimeoutError("record deadline")
+        if index >= 200_000:
+            raise ValueError("record limit")
+        offsets.append(match.end())
+    return offsets
+
+
+def _record_scores(evidence, signals) -> dict[str, float]:
+    if not signals:
+        return fuse(evidence)
+    # The gate may filter a category/rule. Never reintroduce filtered evidence
+    # by using the unfiltered scores cached alongside the verdict.
+    scoped = {s.rule_id for s in signals}
+    accepted = {rule for category, rule, _ in evidence if category == "PII"}
+    scores = fuse(tuple(e for e in evidence if e[0] != "PII" or e[1] not in scoped))
+    groups: dict[tuple, list] = {}
+    for signal in signals:
+        if signal.rule_id in accepted:
+            groups.setdefault(signal.record, []).append(("PII", signal.rule_id, signal.score))
+    for group in groups.values():
+        scores["PII"] = max(scores.get("PII", 0.0), fuse(tuple(group))["PII"])
+    return scores
 
 
 def _normalize(value: str) -> str:
@@ -87,6 +206,24 @@ def _digest(value: str) -> bytes:
     text out of the retained index.
     """
     return hashlib.blake2b(value.encode("utf-8"), digest_size=16).digest()
+
+
+def edm_strength(facts: Iterable[tuple[bytes, bytes, bytes]]) -> float:
+    """Require distinct values assigned to distinct fields of one enrollment."""
+    by_person: dict[bytes, dict[bytes, set[bytes]]] = {}
+    for subject, name, value in facts:
+        by_person.setdefault(subject, {}).setdefault(name, set()).add(value)
+    strength = 0.0
+    for fields in by_person.values():
+        # One registered value per field. Two aliases of the same value
+        # therefore remain one fact even if their field names differ.
+        distinct = len({v for values in fields.values() for v in values})
+        count = min(len(fields), distinct)
+        if count >= 3:
+            return 0.95
+        if count == 2:
+            strength = 0.88
+    return strength
 
 
 @dataclass(frozen=True)
@@ -133,38 +270,59 @@ class EDMIndex:
         Views are never concatenated: that could manufacture a multiword field
         that was not present in any source. Candidates and hits are bounded.
         """
+        return self.matches_records(((0, form) for form in normalized_forms), deadline)
+
+    def matches_records(self, records: Iterable[tuple[int, str]], deadline: float) -> list[_Finding]:
         if not self._digests:
             return []
-        hits: dict[str, set[str]] = {}
-        candidates: set[str] = set()
+        candidates: set[tuple[int, str]] = set()
         scanned = 0
-        for normalized in normalized_forms:
+        # Split before whitespace folding. Preserve the row ordinal across
+        # equivalent views without combining values from different rows.
+        for origin, form in records:
             previous = None
-            for number, match in enumerate(_EDM_TOKEN.finditer(normalized)):
-                if number % 1024 == 0 and time.monotonic() > deadline:
+            row = origin
+            for match in _EDM_TOKEN.finditer(form):
+                if scanned % 1024 == 0 and time.monotonic() > deadline:
                     raise TimeoutError("EDM deadline")
                 scanned += 1
                 if scanned > 200_000 or len(candidates) > 200_000:
                     raise ValueError("EDM candidate limit")
+                lines = form.count("\n", previous.end() if previous else 0, match.start())
+                if lines:
+                    row += lines
+                    previous = None
                 token = match.group()
-                candidates.add(token)
+                candidates.add((row, token))
                 if previous is not None and match.start() - previous.end() == 1:
-                    candidates.add(previous.group() + " " + token)
+                    candidates.add((row, previous.group() + " " + token))
                 if self._chinese_lengths and _CHINESE_RUN.fullmatch(token):
                     for size in self._chinese_lengths:
                         for offset in range(len(token) - size + 1):
-                            candidates.add(token[offset:offset + size])
+                            candidates.add((row, token[offset:offset + size]))
                 previous = match
-        for number, candidate in enumerate(candidates):
+        hits: dict[int, set[tuple[bytes, bytes, bytes]]] = {}
+        known: dict[str, bytes] = {}
+        count = 0
+        for number, (row, candidate) in enumerate(candidates):
             if number % 1024 == 0 and time.monotonic() > deadline:
                 raise TimeoutError("EDM deadline")
-            digest = _edm_digest(self._key, candidate)
-            for record_id, field_name in self._digests.get(digest, ()):
-                hits.setdefault(record_id, set()).add(field_name)
+            if candidate not in known:
+                known[candidate] = bytes.fromhex(_edm_digest(self._key, candidate))
+            digest = known[candidate]
+            for record_id, field_name in self._digests.get(digest.hex(), ()):
+                count += 1
+                if count > 65_536:
+                    raise ValueError("EDM match limit")
+                subject = hmac.digest(self._key, b"record\0" + record_id.encode(), "sha256")
+                field_id = hmac.digest(self._key, b"field\0" + field_name.encode(), "sha256")
+                hits.setdefault(row, set()).add((subject, field_id, digest))
         findings = []
-        for fields in hits.values():
-            score = 0.95 if len(fields) >= 3 else 0.88 if len(fields) == 2 else 0.40
-            findings.append(_Finding("PII", "EDM_CORROBORATED" if len(fields) >= 2 else "EDM_SINGLE_FIELD", score))
+        for row, facts in sorted(hits.items()):
+            score = edm_strength(facts)
+            rule = "EDM_CORROBORATED" if score else "EDM_SINGLE_FIELD"
+            findings.extend(_Finding("PII", rule, score or 0.40, (-1, row), edm=fact)
+                            for fact in sorted(facts))
         return findings
 
 
@@ -231,13 +389,26 @@ def fuse(evidence: tuple[tuple[str, str, float], ...]) -> dict[str, float]:
     families: dict[tuple[str, str], float] = {}
     for category, rule_id, score in evidence:
         family = rule_id.removesuffix("_DECODED")
+        # Re-registering a document, normalizing it or changing its ID does
+        # not create independent facts. Keep the strongest classification.
+        if family.startswith(("CONTENT_INDEX:", "CONTENT_INDEX_NORMALIZED:", "FINGERPRINT:")):
+            family = "REGISTERED_DOCUMENT"
+        elif family.startswith("SEMANTIC_CORROBORATED:"):
+            family = "SEMANTIC_CORROBORATED"
         if family in {"ENTROPY_TOKEN", "ENTROPY_TOKEN_CONTEXT"}:
             family = "ENTROPY_TOKEN"
         key = (category, family)
         families[key] = max(families.get(key, 0.0), score)
     scores: dict[str, float] = {}
     for (category, _family), score in families.items():
+        if _family == "EDM_SINGLE_FIELD":
+            # It can describe exactly the same name or number as a regex.
+            # Only separately corroborated EDM has independent weight.
+            continue
         scores[category] = 1 - (1 - scores.get(category, 0.0)) * (1 - score)
+    for (category, family), score in families.items():
+        if family == "EDM_SINGLE_FIELD":
+            scores[category] = max(scores.get(category, 0.0), score)
     return {category: round(score, 4) for category, score in scores.items()}
 
 
@@ -440,6 +611,9 @@ _CODE_SIGNALS = tuple(re.compile(expr) for expr in (
     r"\b(?:def|function|class|import|return|public|private|const|let|var)\b",
     r"=>|::|->", r"[;{}]\s*$", r"#include|#define", r"\b(?:if|for|while)\s*\(",
 ))
+# These signals can span arbitrarily many newline/whitespace characters. Their
+# presence cannot be reconstructed from independently scanned newline chunks.
+_FULL_TEXT_CODE_SIGNAL_BITS = frozenset({2, 4})
 
 
 # Zero-width and bidi/format characters render as nothing, so `AKIA<ZWSP>...`
@@ -451,21 +625,26 @@ _INVISIBLE = re.compile("[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\uf
 _ESCAPES = re.compile(r"""\\(?=["'\\])|`(?=\S)|\^(?=\S)|["']""")
 
 
+def _normalized_form_always(text: str) -> str:
+    if text.isascii() and not any(ch in text for ch in ('\\', '"', "'", '`', '^')):
+        return text
+    return _ESCAPES.sub("", _INVISIBLE.sub("", unicodedata.normalize("NFKC", text)))
+
+
 def _normalized_form(text: str) -> str | None:
     """One extra form with width folding, invisibles and shell escapes removed.
 
     It is a *rewrite* of the same bytes, not a decoding, so findings on it keep
     their plain rule IDs and get no decoded bonus.
     """
-    if text.isascii() and not any(ch in text for ch in ('\\', '"', "'", '`', '^')):
-        return None
-    form = _ESCAPES.sub("", _INVISIBLE.sub("", unicodedata.normalize("NFKC", text)))
+    form = _normalized_form_always(text)
     return form if form != text else None
 
 
 def _canonical_forms(text: str, deadline: float,
                      registered_value: Callable[[str], bool] | None = None,
-                     *, view_hints: _ViewHints | None = None) -> list[tuple[str, bool]]:
+                     *, view_hints: _ViewHints | None = None,
+                     origins: dict[str, set[int]] | None = None) -> list[tuple[str, bool]]:
     """Bounded local decoding; no evaluation of code or remote resources.
 
     Scan both raw and normalized forms, including nested encodings. Known
@@ -476,10 +655,27 @@ def _canonical_forms(text: str, deadline: float,
     forms: list[tuple[str, bool]] = []
     consumed = 0
     retained = len(text.encode("utf-8"))
+    if origins is not None:
+        origins[text] = {0}
+    # Existing registrations also support an unstructured vertical list
+    # containing only encoded fields of the same enrolled record.
+    vertical = (origins is not None and "\n" in text and
+                re.fullmatch(r"[A-Za-z0-9+/]{4,256}={0,2}(?:\r?\n[A-Za-z0-9+/]{4,256}={0,2})+", text))
 
     def enqueue(value: str, decoded: bool, depth: int, *, charge: bool = True,
-                decoded_bytes: int | None = None) -> None:
-        nonlocal consumed, retained
+                decoded_bytes: int | None = None, offset: int | None = None) -> None:
+        nonlocal consumed, retained, boundaries
+        if origins is not None:
+            if offset is not None and not vertical:
+                if boundaries is None:
+                    boundaries = _breaks(form, deadline)
+                row = bisect_right(boundaries, offset)
+            else:
+                row = 0
+            starts = origins.setdefault(value, set())
+            starts.update({start + row for start in origins[form]})
+            if len(starts) > 4096:
+                raise ValueError("decoded record limit")
         if value in seen:
             return
         if depth > MAX_DECODE_DEPTH or len(seen) >= MAX_CANONICAL_FORMS:
@@ -508,6 +704,7 @@ def _canonical_forms(text: str, deadline: float,
         return cost
 
     for form, was_decoded, depth in queue:
+        boundaries = None
         if time.monotonic() > deadline:
             raise TimeoutError("decode deadline")
         forms.append((form, was_decoded))
@@ -545,7 +742,7 @@ def _canonical_forms(text: str, deadline: float,
                 except (ValueError, UnicodeDecodeError, binascii.Error):
                     continue
                 if len(value) >= 8 and any(char.isalnum() for char in value):
-                    enqueue(value, True, depth + 1)
+                    enqueue(value, True, depth + 1, offset=match.start())
         if registered_value is not None:
             # Short base64 overlaps ordinary words. Only retain a short
             # decoding if its complete value, possibly after further short
@@ -567,7 +764,7 @@ def _canonical_forms(text: str, deadline: float,
                         break
                     decoded_cost += len(data)
                     if len(value) >= 2 and registered_value(value):
-                        enqueue(value, True, depth + step, decoded_bytes=decoded_cost)
+                        enqueue(value, True, depth + step, decoded_bytes=decoded_cost, offset=match.start())
                         break
                     if value == token or _SHORT_BASE64.fullmatch(value) is None:
                         break
@@ -609,8 +806,13 @@ def _block_witnesses(block: str) -> frozenset[str]:
     if not block.isascii():
         possible.add("CN_NAME")
     if ":" in block or "=" in block:
+        possible.add(_ASSIGN_DELIM)
+    lowered = block.casefold()
+    if any(kw in lowered for kw in _ASSIGN_KEYWORDS):
+        possible.add(_ASSIGN_KEYWORD)
+    if _ASSIGN_DELIM in possible and _ASSIGN_KEYWORD in possible:
         possible.add("ASSIGNED_SECRET")
-    if "bearer" in block.casefold():
+    if "bearer" in lowered:
         possible.add("BEARER_TOKEN")
     return frozenset(possible)
 
@@ -632,21 +834,33 @@ def _long_view_hints(deadline: float) -> _ViewHints:
             if time.monotonic() > deadline:
                 raise TimeoutError("rule prefilter deadline")
             possible.update(block_hints(form[offset:offset + _WITNESS_BLOCK + _WITNESS_OVERLAP]))
+        if _ASSIGN_DELIM in possible and _ASSIGN_KEYWORD in possible:
+            possible.add("ASSIGNED_SECRET")
         return frozenset(possible)
 
     return hints
 
 
-def _rules(forms: list[tuple[str, bool]], deadline: float, *, view_hints: _ViewHints | None = None) -> list[_Finding]:
+def _rules(
+    forms: list[tuple[str, bool]],
+    deadline: float,
+    *,
+    view_hints: _ViewHints | None = None,
+    rule_subset: frozenset[str] | None = None,
+    span_bounds: tuple[int, int] | None = None,
+) -> list[_Finding]:
     results = []
     if view_hints is None:
         view_hints = _long_view_hints(deadline)
-    for form, decoded in forms:
+    for view, (form, decoded) in enumerate(forms):
+        boundaries = None
         possible = view_hints(form)
         # Necessary syntax only, never a semantic allowlist. Avoid repeatedly
         # running broad patterns over long benign prose with no such syntax.
         has_digits = possible is not None or re.search(r"\d", form) is not None
         for rule_id, category, pattern, base, context, validator in _RULES:
+            if rule_subset is not None and rule_id not in rule_subset:
+                continue
             if time.monotonic() > deadline:
                 raise TimeoutError("rules deadline")
             if possible is not None and rule_id in _WITNESS_RULES and rule_id not in possible:
@@ -662,16 +876,29 @@ def _rules(forms: list[tuple[str, bool]], deadline: float, *, view_hints: _ViewH
             for number, match in enumerate(pattern.finditer(form)):
                 if number % 1024 == 0 and time.monotonic() > deadline:
                     raise TimeoutError("rules deadline")
+                if span_bounds is not None and not (span_bounds[0] <= match.start() < span_bounds[1]):
+                    continue
                 value = match.group(match.lastindex or 0)
                 if _BENIGN.fullmatch(value.strip()) or value in _PUBLIC_CREDENTIAL_EXAMPLES:
                     continue
-                neighborhood = form[max(0, match.start() - 32):match.end() + 32].casefold()
+                left, right = max(0, match.start() - 32), match.end() + 32
+                scope = {}
+                if category == "PII":
+                    if boundaries is None:
+                        boundaries = _breaks(form, deadline)
+                    row = bisect_right(boundaries, match.start())
+                    if row:
+                        left = max(left, boundaries[row - 1])
+                    if row < len(boundaries):
+                        right = min(right, boundaries[row])
+                    scope = {"record": (view, row), "span": match.span()}
+                neighborhood = form[left:right].casefold()
                 contextual = any(keyword in neighborhood for keyword in context)
                 if validator and not validator(match.group(0).strip()):
                     # Synthetic data and OCR often contain invalid check digits. A
                     # labeled, well-shaped value still merits a denied REVIEW.
                     if contextual and rule_id in {"CN_ID", "PAYMENT_CARD"}:
-                        results.append(_Finding(category, rule_id + "_CONTEXT_UNVERIFIED", 0.55))
+                        results.append(_Finding(category, rule_id + "_CONTEXT_UNVERIFIED", 0.55, **scope))
                     continue
                 score = base + (0.20 if contextual else 0)
                 if rule_id == "ASSIGNED_SECRET" and len(value) >= 20 and _entropy(value) >= 3.5:
@@ -680,7 +907,8 @@ def _rules(forms: list[tuple[str, bool]], deadline: float, *, view_hints: _ViewH
                 # URL/escape views also retain untouched neighbours, so a
                 # decoded-form bonus would falsely promote an unrelated name
                 # or build identifier. Preserve provenance in the rule ID only.
-                results.append(_Finding(category, rule_id + ("_DECODED" if decoded else ""), min(0.99, score)))
+                results.append(_Finding(category, rule_id + ("_DECODED" if decoded else ""),
+                                        min(0.99, score), **scope))
     return results
 
 
@@ -747,7 +975,13 @@ _ENTROPY_CONTEXT_RE = re.compile(
              else re.escape(word) for word in _ENTROPY_CONTEXT))
 
 
-def _entropy_layer(forms: list[tuple[str, bool]], deadline: float, *, view_hints: _ViewHints | None = None) -> list[_Finding]:
+def _entropy_layer(
+    forms: list[tuple[str, bool]],
+    deadline: float,
+    *,
+    view_hints: _ViewHints | None = None,
+    span_bounds: tuple[int, int] | None = None,
+) -> list[_Finding]:
     """Run over the decoded forms too: an encoded secret hides from the rules.
 
     Base64 or hex wrapping leaves a high-entropy blob whose *decoded* value is
@@ -763,6 +997,8 @@ def _entropy_layer(forms: list[tuple[str, bool]], deadline: float, *, view_hints
         for number, match in enumerate(_ENTROPY_TOKENS.finditer(form)):
             if number % 1024 == 0 and time.monotonic() > deadline:
                 raise TimeoutError("entropy deadline")
+            if span_bounds is not None and not (span_bounds[0] <= match.start() < span_bounds[1]):
+                continue
             token = match.group()
             if token in _PUBLIC_CREDENTIAL_EXAMPLES:
                 continue
@@ -811,6 +1047,15 @@ def _entropy_layer(forms: list[tuple[str, bool]], deadline: float, *, view_hints
     return findings
 
 
+def _code_findings(signals: int, symbol_count: int, text_length: int) -> list[_Finding]:
+    """Apply the same cutoffs to whole-text and merged window statistics."""
+    if signals >= 4:
+        return [_Finding("SOURCE_CODE", "CODE_STRUCTURE", 0.85)]
+    if signals >= 2 and symbol_count / max(1, text_length) > 0.03:
+        return [_Finding("SOURCE_CODE", "CODE_STRUCTURE", 0.60)]
+    return []
+
+
 def _code_layer(text: str, deadline: float) -> list[_Finding]:
     if time.monotonic() > deadline:
         raise TimeoutError("code deadline")
@@ -822,61 +1067,548 @@ def _code_layer(text: str, deadline: float) -> list[_Finding]:
     if nonempty_lines < 2:
         return []
     signals = sum(bool(pattern.search(text)) for pattern in _CODE_SIGNALS)
-    symbol_ratio = sum(text.count(char) for char in "{}();=<>") / max(1, len(text))
-    if signals >= 4:
-        return [_Finding("SOURCE_CODE", "CODE_STRUCTURE", 0.85)]
-    if signals >= 2 and symbol_ratio > 0.03:
-        return [_Finding("SOURCE_CODE", "CODE_STRUCTURE", 0.60)]
-    return []
+    symbol_count = sum(text.count(char) for char in "{}();=<>")
+    return _code_findings(signals, symbol_count, len(text))
+
+
+def _has_decode_transform(
+    values: tuple[str, ...],
+    deadline: float,
+    registered_value: Callable[[str], bool] | None,
+) -> bool:
+    """Return True if any view triggers decoding beyond plain NFKC/escape folding."""
+    for value in values:
+        if time.monotonic() > deadline:
+            raise TimeoutError("decode precheck deadline")
+        if _PERCENT_ESCAPE.search(value) or _CHAR_ESCAPE.search(value):
+            return True
+        if _LONG_TOKEN_WITNESS.search(value):
+            for expression, hex_mode in ((_HEX, True), (_BASE64, False), (_BASE64URL, False)):
+                for number, match in enumerate(expression.finditer(value)):
+                    if number % 256 == 0 and time.monotonic() > deadline:
+                        raise TimeoutError("decode precheck deadline")
+                    token = match.group()
+                    if len(token) > 262_144:
+                        return True
+                    try:
+                        data = (bytes.fromhex(token) if hex_mode else base64.b64decode(
+                            token + "=" * (-len(token) % 4), altchars=b"-_", validate=True))
+                        decoded = data.decode("utf-8")
+                    except (ValueError, UnicodeDecodeError, binascii.Error):
+                        continue
+                    if len(decoded) >= 8 and any(char.isalnum() for char in decoded):
+                        return True
+        if registered_value is not None:
+            for number, match in enumerate(_SHORT_BASE64.finditer(value)):
+                if number % 256 == 0 and time.monotonic() > deadline:
+                    raise TimeoutError("decode precheck deadline")
+                token = match.group()
+                for _step in range(1, MAX_DECODE_DEPTH + 2):
+                    try:
+                        data = base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
+                        decoded = data.decode("utf-8")
+                    except (ValueError, UnicodeDecodeError, binascii.Error):
+                        break
+                    if len(decoded) >= 2 and registered_value(decoded):
+                        return True
+                    if decoded == token or _SHORT_BASE64.fullmatch(decoded) is None:
+                        break
+                    token = decoded
+    return False
 
 
 class ContentDLPEngine:
-    """Inspect immutable text or file bytes with the same local four-layer policy."""
+    """Inspect immutable text or file bytes with bounded local recognition layers."""
 
-    def __init__(self, index: FingerprintIndex | None = None, edm_index: EDMIndex | None = None):
+    def __init__(
+        self,
+        index: FingerprintIndex | None = None,
+        edm_index: EDMIndex | None = None,
+        *,
+        content_index: ContentIndex | None = None,
+        window_cache: WindowEvidenceCache | None = None,
+        semantic_runtime: SemanticRuntime | None = None,
+        window_target_chars: int = 32 * 1024,
+    ):
         self.index = index
         self.edm_index = edm_index
+        self.content_index = content_index
+        self.window_cache = window_cache
+        self.semantic_runtime = semantic_runtime
+        self.window_target_chars = window_target_chars
 
-    def inspect_text(self, text: str) -> DLPVerdict:
+    def pin_semantic_snapshot(self) -> str | None:
+        """Pin one immutable semantic snapshot ID for the duration of a request."""
+        if self.semantic_runtime is None:
+            return None
+        try:
+            if self.semantic_runtime.mode == "observe":
+                # Snapshot loading and integrity/model checks belong to the
+                # background observer, never the request's blocking path.
+                pointer = self.semantic_runtime.store.read_current_pointer()
+                snapshot_id = pointer.get("snapshot_id") if pointer else None
+                # This identifier can reach a validated audit field. A corrupt
+                # observer pointer must never make the required audit fail.
+                return (snapshot_id if isinstance(snapshot_id, str)
+                        and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", snapshot_id) else None)
+            return self.semantic_runtime.pin_snapshot().metadata.snapshot_id
+        except Exception:
+            if self.semantic_runtime.mode == "enforce":
+                raise
+            return None
+
+    def decision_snapshot(self) -> str | None:
+        """Only a required index may perform pointer I/O on the decision path.
+
+        An observer receives None and resolves the active snapshot on its worker.
+        Its observation row records the actual snapshot used for that task.
+        """
+        if self.semantic_runtime is None or self.semantic_runtime.mode == "observe":
+            return None
+        return self.pin_semantic_snapshot()
+
+    def _inspect_chunk_local(
+        self,
+        chunk: TextChunk,
+        total_len: int,
+        deadline: float,
+        *,
+        source_category: str,
+        rule_scope: str,
+    ):
+        from .window_cache import WindowEvidence
+
+        assert self.window_cache is not None
+        key = self.window_cache.make_key(
+            chunk,
+            rule_version=RULE_VERSION,
+            norm_version=NORM_VERSION,
+            source_category=source_category,
+            rule_scope=rule_scope,
+        )
+        cached = self.window_cache.get(key, rolling_tag=chunk.rolling_tag)
+        if cached is not None:
+            return cached, True
+
+        if time.monotonic() > deadline:
+            raise TimeoutError("window inspection deadline")
+
+        norm_left = _normalized_form_always(chunk.left_ctx)
+        norm_chunk = _normalized_form_always(chunk.text)
+        norm_right = _normalized_form_always(chunk.right_ctx)
+        boundary_touched = (
+            (chunk.start > 0 and len(norm_left) < 64)
+            or (chunk.end < total_len and len(norm_right) < 64)
+        )
+
+        witnesses = set(_block_witnesses(chunk.text))
+        if norm_chunk != chunk.text:
+            witnesses.add(_HAS_NORM_DIFF)
+            witnesses.update(_block_witnesses(norm_chunk))
+
+        views = (chunk.text,) if norm_chunk == chunk.text else (chunk.text, norm_chunk)
+        has_transforms = _has_decode_transform(
+            views,
+            deadline,
+            self.edm_index.is_registered_value if self.edm_index else None,
+        )
+
+        local_findings: list[_Finding] = []
+        if not boundary_touched and not has_transforms:
+            raw_halo = chunk.left_ctx + chunk.text + chunk.right_ctx
+            raw_bounds = (len(chunk.left_ctx), len(chunk.left_ctx) + len(chunk.text))
+            raw_witnesses = _block_witnesses(raw_halo)
+            raw_hints = lambda _f, w=raw_witnesses: w
+            local_findings.extend(
+                _rules(
+                    [(raw_halo, False)],
+                    deadline,
+                    view_hints=raw_hints,
+                    rule_subset=_BOUNDED_LOCAL_RULES,
+                    span_bounds=raw_bounds,
+                )
+            )
+            local_findings.extend(
+                _entropy_layer(
+                    [(raw_halo, False)],
+                    deadline,
+                    view_hints=raw_hints,
+                    span_bounds=raw_bounds,
+                )
+            )
+            if norm_left != chunk.left_ctx or norm_chunk != chunk.text or norm_right != chunk.right_ctx:
+                norm_halo = norm_left + norm_chunk + norm_right
+                norm_bounds = (len(norm_left), len(norm_left) + len(norm_chunk))
+                norm_witnesses = _block_witnesses(norm_halo)
+                norm_hints = lambda _f, w=norm_witnesses: w
+                local_findings.extend(
+                    _rules(
+                        [(norm_halo, False)],
+                        deadline,
+                        view_hints=norm_hints,
+                        rule_subset=_BOUNDED_LOCAL_RULES,
+                        span_bounds=norm_bounds,
+                    )
+                )
+                local_findings.extend(
+                    _entropy_layer(
+                        [(norm_halo, False)],
+                        deadline,
+                        view_hints=norm_hints,
+                        span_bounds=norm_bounds,
+                    )
+                )
+
+        dedup: dict[tuple[str, str], float] = {}
+        for item in local_findings:
+            pair = (item.category, item.rule_id)
+            dedup[pair] = max(item.score, dedup.get(pair, item.score))
+        evidence_tuples = tuple(
+            (cat, rule, round(score, 4)) for (cat, rule), score in sorted(dedup.items())
+        )
+        # Only newline-local code signals are additive. Cross-line signals are
+        # checked against the complete text after cached evidence is merged.
+        code_mask = 0
+        for bit, pattern in enumerate(_CODE_SIGNALS):
+            if bit in _FULL_TEXT_CODE_SIGNAL_BITS:
+                continue
+            if pattern.search(chunk.text):
+                code_mask |= 1 << bit
+        code_symbols = sum(chunk.text.count(ch) for ch in "{}();=<>")
+        nonempty = 0
+        for line in StringIO(chunk.text):
+            if line.strip():
+                nonempty += 1
+                if nonempty >= 2:
+                    break
+        entry = WindowEvidence(
+            key=key,
+            rolling_tag=chunk.rolling_tag,
+            completed=True,
+            evidence=evidence_tuples,
+            witnesses=frozenset(witnesses),
+            has_transforms=has_transforms,
+            covered_families=_BOUNDED_LOCAL_RULES | {"ENTROPY_TOKEN", "CODE_STRUCTURE"},
+            boundary_touched=boundary_touched,
+            code_signal_mask=code_mask,
+            code_symbol_count=code_symbols,
+            nonempty_lines=nonempty,
+        )
+        self.window_cache.put(entry)
+        return entry, False
+
+    def _run_content_index(self, forms: list[tuple[str, bool]], deadline: float) -> list[_Finding]:
+        if self.content_index is None:
+            return []
+        findings: list[_Finding] = []
+        for form, decoded in forms:
+            if time.monotonic() > deadline:
+                raise TimeoutError("content index deadline")
+            for row, method in self.content_index.matches_with_methods(form, deadline=deadline):
+                category = "SOURCE_CODE" if "source_code" in row.data_types else "INTERNAL_DOC"
+                prefix = "CONTENT_INDEX" if method == "exact" else "CONTENT_INDEX_NORMALIZED"
+                suffix = "_DECODED" if decoded else ""
+                score = {"SECRET": 0.95, "CONFIDENTIAL": 0.95, "PUBLIC": 0.0}.get(row.sensitivity, 0.45)
+                findings.append(_Finding(category, f"{prefix}:{row.registration_id}{suffix}"[:128], score))
+        return findings
+
+    def _run_semantic(
+        self,
+        text: str,
+        deadline: float,
+        *,
+        semantic_snapshot_id: str | None,
+        timings: dict[str, float | int | str] | None,
+    ) -> list[_Finding]:
+        if self.semantic_runtime is None:
+            return []
+        outcome = self.semantic_runtime.inspect_text(
+            text, deadline=deadline, snapshot_id=semantic_snapshot_id
+        )
+        if timings is not None:
+            timings["semantic_ms"] = outcome.elapsed_ms
+            timings["semantic_status"] = outcome.status
+            timings["semantic_chunks_total"] = outcome.chunks_total
+            timings["semantic_chunks_checked"] = outcome.chunks_checked
+            timings["semantic_embed_hits"] = outcome.embedding_cache_hits
+            timings["semantic_embed_misses"] = outcome.embedding_cache_misses
+            if outcome.snapshot_id:
+                timings["semantic_snapshot_id"] = outcome.snapshot_id
+
+        if self.semantic_runtime.mode == "enforce":
+            if not outcome.complete:
+                if outcome.status == "timeout":
+                    raise TimeoutError(outcome.error or "semantic inspection timeout")
+                raise RuntimeError(outcome.error or f"semantic inspection incomplete: {outcome.status}")
+
+        findings: list[_Finding] = []
+        for match in outcome.matches:
+            if match.classification == "SEMANTIC_CORROBORATED":
+                if self.semantic_runtime.scope_enforced(match.scope):
+                    findings.append(
+                        _Finding("INTERNAL_DOC", f"SEMANTIC_CORROBORATED:{match.doc_id}"[:128], match.corroboration_score)
+                    )
+                else:
+                    findings.append(
+                        _Finding("INTERNAL_DOC", "SEMANTIC_CORROBORATED_OBSERVE", match.corroboration_score)
+                    )
+            elif match.classification == "SEMANTIC_SIMILAR_ONLY":
+                findings.append(
+                    _Finding("INTERNAL_DOC", "SEMANTIC_SIMILAR_ONLY", match.corroboration_score)
+                )
+        return findings
+
+    def inspect_text(
+        self,
+        text: str,
+        *,
+        deadline: float | None = None,
+        source_category: str = "generic",
+        timings: dict[str, float | int | str] | None = None,
+        semantic_snapshot_id: str | None = None,
+    ) -> DLPVerdict:
+        began = time.perf_counter()
+        deadline = clamp_deadline(deadline)
         if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_TEXT_BYTES:
             return DLPVerdict("BLOCK", "TEXT_UNINSPECTABLE", ("TEXT_UNINSPECTABLE",), ("INSPECTION_ERROR",))
-        deadline = time.monotonic() + INSPECTION_SECONDS
+        active_deadline = (
+            deadline if deadline is not None else time.monotonic() + INSPECTION_SECONDS
+        )
         try:
-            # All recognition layers share the same bounded canonical forms.
-            view_hints = _long_view_hints(deadline)
-            forms = _canonical_forms(text, deadline,
-                                     self.edm_index.is_registered_value if self.edm_index else None,
-                                     view_hints=view_hints)
-            findings = _rules(forms, deadline, view_hints=view_hints)
-            findings.extend(_split_credential_layer(forms, deadline))
-            findings.extend(_entropy_layer(forms, deadline, view_hints=view_hints))
-            if self.edm_index or self.index:
-                normalized_forms = [_normalize(form) for form, _decoded in forms]
-                if self.edm_index:
-                    findings.extend(self.edm_index.matches_forms(normalized_forms, deadline))
-                if self.index:
-                    for normalized in normalized_forms:
-                        findings.extend(self.index.matches(normalized, deadline))
-            findings.extend(_code_layer(text, deadline))
-            if time.monotonic() > deadline:
+            if time.monotonic() > active_deadline:
                 raise TimeoutError("inspection deadline")
-            return DLPVerdict.from_findings(findings)
-        except Exception:
-            return DLPVerdict("BLOCK", "INSPECTION_FAILED", ("INSPECTION_FAILED",),
-                              ("INSPECTION_ERROR",),
-                              {"INSPECTION_ERROR": 1.0},
-                              (("INSPECTION_ERROR", "INSPECTION_FAILED", 1.0),))
 
-    def inspect_file_bytes(self, name: str, data: bytes) -> DLPVerdict:
+            used_window_fast_path = False
+            window_hits = 0
+            window_misses = 0
+            forms: list[tuple[str, bool]] = []
+            findings: list[_Finding] = []
+
+            if self.window_cache is not None and len(text) >= self.window_target_chars:
+                from .window_cache import segment_text
+
+                t_win = time.perf_counter()
+                chunks = segment_text(
+                    text,
+                    target_chars=self.window_target_chars,
+                    hmac_key=self.window_cache.hmac_key,
+                )
+                all_clean = all(
+                    c.clean_left_boundary and c.clean_right_boundary for c in chunks
+                )
+                if all_clean and len(chunks) >= 2:
+                    rule_scope = "edm" if self.edm_index is not None else "base"
+                    chunk_entries = []
+                    fallback = False
+                    for chunk in chunks:
+                        entry, hit = self._inspect_chunk_local(
+                            chunk,
+                            len(text),
+                            active_deadline,
+                            source_category=source_category,
+                            rule_scope=rule_scope,
+                        )
+                        if hit:
+                            window_hits += 1
+                        else:
+                            window_misses += 1
+                        if entry.boundary_touched or entry.has_transforms:
+                            fallback = True
+                            break
+                        chunk_entries.append(entry)
+                    if not fallback:
+                        used_window_fast_path = True
+                        union_witnesses: set[str] = set()
+                        code_mask_union = 0
+                        code_symbol_total = 0
+                        nonempty_total = 0
+                        for entry in chunk_entries:
+                            union_witnesses.update(entry.witnesses)
+                            code_mask_union |= entry.code_signal_mask
+                            code_symbol_total += entry.code_symbol_count
+                            nonempty_total += entry.nonempty_lines
+                            for cat, rule, score in entry.evidence:
+                                findings.append(_Finding(cat, rule, score))
+                        if _ASSIGN_DELIM in union_witnesses and _ASSIGN_KEYWORD in union_witnesses:
+                            union_witnesses.add("ASSIGNED_SECRET")
+                        has_norm_diff = _HAS_NORM_DIFF in union_witnesses
+                        union_witnesses.discard(_HAS_NORM_DIFF)
+                        cached_w = frozenset(union_witnesses)
+                        forms = [(text, False)]
+                        if has_norm_diff:
+                            norm_text = _normalized_form(text)
+                            if norm_text is not None:
+                                forms.append((norm_text, False))
+                        if timings is not None:
+                            timings["window_ms"] = round((time.perf_counter() - t_win) * 1000, 3)
+                            timings["decode_ms"] = 0.0
+                            timings["entropy_ms"] = 0.0
+                        t_rules = time.perf_counter()
+                        cached_hints = lambda _f, w=cached_w: w
+                        findings.extend(
+                            _rules(
+                                forms,
+                                active_deadline,
+                                view_hints=cached_hints,
+                                rule_subset=_FULL_TEXT_RULES,
+                            )
+                        )
+                        if timings is not None:
+                            timings["rules_ms"] = round((time.perf_counter() - t_rules) * 1000, 3)
+                        t_split = time.perf_counter()
+                        if "GITHUB_TOKEN" in cached_w:
+                            findings.extend(_split_credential_layer(forms, active_deadline))
+                        if timings is not None:
+                            timings["split_ms"] = round((time.perf_counter() - t_split) * 1000, 3)
+
+            origins = {} if self.edm_index else None
+            if not used_window_fast_path:
+                view_hints = _long_view_hints(active_deadline)
+                t0 = time.perf_counter()
+                forms = _canonical_forms(
+                    text,
+                    active_deadline,
+                    self.edm_index.is_registered_value if self.edm_index else None,
+                    view_hints=view_hints,
+                    origins=origins,
+                )
+                t1 = time.perf_counter()
+                findings = _rules(forms, active_deadline, view_hints=view_hints)
+                t2 = time.perf_counter()
+                findings.extend(_split_credential_layer(forms, active_deadline))
+                t3 = time.perf_counter()
+                findings.extend(_entropy_layer(forms, active_deadline, view_hints=view_hints))
+                t4 = time.perf_counter()
+                if timings is not None:
+                    timings["decode_ms"] = round((t1 - t0) * 1000, 3)
+                    timings["rules_ms"] = round((t2 - t1) * 1000, 3)
+                    timings["split_ms"] = round((t3 - t2) * 1000, 3)
+                    timings["entropy_ms"] = round((t4 - t3) * 1000, 3)
+
+            if self.edm_index or self.index:
+                t_norm = time.perf_counter()
+                if self.edm_index:
+                    t_edm = time.perf_counter()
+                    rows = {}
+                    for form, _ in forms:
+                        normalized = "\n".join(_normalize(part) for part in _RECORD_END.split(form))
+                        for origin in origins.get(form, (0,)):
+                            rows[(origin, normalized)] = None
+                    findings.extend(self.edm_index.matches_records(rows, active_deadline))
+                    if timings is not None:
+                        timings["edm_ms"] = round((time.perf_counter() - t_edm) * 1000, 3)
+                if self.index:
+                    t_fp = time.perf_counter()
+                    for normalized in dict.fromkeys(_normalize(form) for form, _ in forms):
+                        findings.extend(self.index.matches(normalized, active_deadline))
+                    if timings is not None:
+                        timings["fingerprint_ms"] = round((time.perf_counter() - t_fp) * 1000, 3)
+                elif timings is not None and "edm_ms" not in timings:
+                    timings["edm_ms"] = round((time.perf_counter() - t_norm) * 1000, 3)
+
+            if self.content_index is not None:
+                t_ci = time.perf_counter()
+                findings.extend(self._run_content_index(forms, active_deadline))
+                if timings is not None:
+                    timings["content_index_ms"] = round((time.perf_counter() - t_ci) * 1000, 3)
+
+            t_code = time.perf_counter()
+            if used_window_fast_path:
+                if nonempty_total >= 2:
+                    for bit in _FULL_TEXT_CODE_SIGNAL_BITS:
+                        if _CODE_SIGNALS[bit].search(text):
+                            code_mask_union |= 1 << bit
+                    findings.extend(_code_findings(code_mask_union.bit_count(), code_symbol_total, len(text)))
+            else:
+                findings.extend(_code_layer(text, active_deadline))
+            if timings is not None:
+                timings["code_ms"] = round((time.perf_counter() - t_code) * 1000, 3)
+
+            # Enforce deadline for all required deterministic checks before optional
+            # observe-mode semantic inspection runs.
+            if time.monotonic() > active_deadline:
+                raise TimeoutError("inspection deadline")
+
+            if self.semantic_runtime is not None:
+                if self.semantic_runtime.mode == "observe":
+                    # The bounded queue rejects work immediately when full. No
+                    # retrieval, model inference, or index loading runs here,
+                    # and observation never changes the current verdict.
+                    submitted_at = time.perf_counter()
+                    try:
+                        context = {"source_category": source_category}
+                        if timings and "observation_id" in timings:
+                            context.update(observation_id=timings["observation_id"],
+                                           item_index=timings["item_index"])
+                        queued = self.semantic_runtime.submit_observation(
+                            text,
+                            snapshot_id=semantic_snapshot_id,
+                            context=context,
+                        )
+                    except Exception:
+                        queued = False
+                    if timings is not None:
+                        timings["semantic_status"] = "queued" if queued else "dropped"
+                        timings["semantic_queued"] = int(bool(queued))
+                        timings["semantic_dropped"] = int(not queued)
+                        timings["semantic_submit_ms"] = round(
+                            (time.perf_counter() - submitted_at) * 1000, 3
+                        )
+                        if semantic_snapshot_id:
+                            timings["semantic_snapshot_id"] = semantic_snapshot_id
+                else:
+                    findings.extend(
+                        self._run_semantic(
+                            text,
+                            active_deadline,
+                            semantic_snapshot_id=semantic_snapshot_id,
+                            timings=timings,
+                        )
+                    )
+                    if time.monotonic() > active_deadline:
+                        raise TimeoutError("inspection deadline")
+
+            if timings is not None:
+                timings["window_cache_hits"] = window_hits
+                timings["window_cache_misses"] = window_misses
+                timings["window_fast_path"] = used_window_fast_path
+                timings["total_ms"] = round((time.perf_counter() - began) * 1000, 3)
+
+            return DLPVerdict.from_findings(findings)
+        except Exception as error:
+            if timings is not None:
+                timings["total_ms"] = round((time.perf_counter() - began) * 1000, 3)
+            return DLPVerdict.failed(timed_out=isinstance(error, TimeoutError))
+
+    def inspect_file_bytes(
+        self,
+        name: str,
+        data: bytes,
+        *,
+        deadline: float | None = None,
+        source_category: str = "attachment",
+        timings: dict[str, float | int | str] | None = None,
+        semantic_snapshot_id: str | None = None,
+    ) -> DLPVerdict:
         # Document parsers are imported on demand: a text-only gate must not pay
         # for a PDF/OOXML stack it never calls.
         from .file_extract import MAX_FILE_BYTES, UninspectableFile, extract_text
+
+        deadline = clamp_deadline(deadline)
         if not isinstance(data, bytes) or len(data) > MAX_FILE_BYTES:
             return DLPVerdict("BLOCK", "FILE_UNINSPECTABLE", ("FILE_UNINSPECTABLE",), ("INSPECTION_ERROR",))
+        if deadline is not None and time.monotonic() > deadline:
+            return DLPVerdict.failed(timed_out=True)
         try:
             text = extract_text(name, data)
         except UninspectableFile:
             return DLPVerdict("BLOCK", "FILE_UNINSPECTABLE", ("FILE_UNINSPECTABLE",), ("INSPECTION_ERROR",))
-        except Exception:
-            return DLPVerdict("BLOCK", "INSPECTION_FAILED", ("INSPECTION_FAILED",), ("INSPECTION_ERROR",))
-        return self.inspect_text(text)
+        except Exception as error:
+            return DLPVerdict.failed(timed_out=isinstance(error, TimeoutError))
+        return self.inspect_text(
+            text,
+            deadline=deadline,
+            source_category=source_category,
+            timings=timings,
+            semantic_snapshot_id=semantic_snapshot_id,
+        )

@@ -40,7 +40,7 @@ def start(live_test=False, *, recover_pid: int | None = None) -> int:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         if hub.mutex_running(hub.MUTEX):
-            print("统一守护已启动：同时监视 Codex 桌面端与固定版 Claude CLI。")
+            print("统一守护已启动：按客户端启用配置监视 Codex 与 Claude Code。")
             print("独立监视窗会自动打开；关闭按钮只最小化，关闭当前终端不会停止守护。")
             print(r"可以用 .\guard-service.bat status 查看各进程的防护状态，用 .\guard-service.bat stop 停止。")
             return 0
@@ -55,21 +55,27 @@ def status(as_json=False) -> int:
     state = hub.read_json(hub.STATE_DIR / "state.json")
     running = hub.mutex_running(hub.MUTEX)
     state["hub_running"] = running
+    if not running and state.get("status") == "RUNNING":
+        state["status"] = "OFFLINE"
     # Refresh liveness now; an old file must never look like active protection.
-    state["services"] = {name: hub.service_snapshot(name,
-        hub.read_json(hub.STATE_DIR.parent / directory / "state.json"),
-        running=hub.mutex_running(hub.SERVICE_MUTEXES[name]),
-        experimental=name == "claude" and bool(state.get("claude_live_test")))
-        for name, directory in hub.SERVICE_DIRS.items()}
+    live_test = running and bool(state.get("claude_live_test"))
+    state["services"] = {name: hub.current_service(name, live_test=live_test)
+                         for name in hub.SERVICE_DIRS}
     if as_json:
         print(json.dumps(state, ensure_ascii=False, indent=2))
     else:
         print(f"统一守护：{'运行中' if running else '未运行'}")
         for name, service in state["services"].items():
-            print(f"{name}: {service['status']}；守护 PID {service.get('supervisor_pid') or '-'}")
+            print(f"{name}   {service['status']}   守护 PID {service.get('supervisor_pid') or '-'}")
+            for key, title in (("coverage", "模型路径"), ("dual_layer", "进程内双层"), ("egress", "工具出口")):
+                if key in service and service["enabled"]:
+                    print(f"  {title}   {service[key]['reason']}")
             for row in service["processes"]:
-                print(f"  PID {row['pid']}: {row['state']}；请求 {row['requests'] or 0}，"
-                      f"放行 {row['allowed'] or 0}，拒绝 {row['denied'] or 0}")
+                attachment = f"接入于 {row['attached_at']}" if row["attached"] else "未确认接管"
+                print(f"  PID {row['pid']}   {row['state']}   版本 {row['version'] or '-'}   {attachment}"
+                      f"   请求 {row['requests'] or 0}，放行 {row['allowed'] or 0}，拒绝 {row['denied'] or 0}")
+                if row["detail"]:
+                    print(f"    {row['detail']}")
         print(f"状态与诊断日志：{hub.STATE_DIR}")
     return 0 if running else 1
 
@@ -92,24 +98,38 @@ def stop() -> int:
     return 0
 
 
+def configure_service(name: str, enabled: bool) -> int:
+    hub.set_service_enabled(name, enabled)
+    if enabled:
+        print(f"已启用 {name} 防护；守护器将自动检测当前版本。")
+        return status() if hub.mutex_running(hub.MUTEX) else start()
+    hub.signal_stop(hub.SERVICE_STOP_EVENTS[name])
+    deadline = time.monotonic() + 15
+    while hub.mutex_running(hub.SERVICE_MUTEXES[name]):
+        if time.monotonic() >= deadline:
+            print(f"{name} 停用意图已保存，但停止尚未确认。", file=sys.stderr)
+            return 2
+        time.sleep(0.1)
+    print(f"{name} 防护已关闭；统一守护和监视窗不会自动重新启用它。")
+    return 0
+
+
 def install() -> int:
-    # An explicit experimental startup is allowed, but never persisted as daily protection.
-    from transpect_trace.guard import claude_service as claude
-    try:
-        ready = claude.accepted_pin_valid(claude.load_pin())
-        boundary, reason = claude._egress_health()
-    except Exception as error:
-        print(f"无法确认安装验收：{error}", file=sys.stderr)
+    # Use the resident supervisors' formal or auto-adapted evidence for the
+    # actual running binaries. A bundled default pin cannot vouch for them.
+    enabled = [name for name in hub.SERVICE_DIRS if hub.service_enabled(name)]
+    if not enabled:
+        print("所有客户端防护都已关闭，未安装登录自启。", file=sys.stderr)
         return 2
-    if not ready or not boundary:
-        print(f"拒绝日常自启安装：Claude 完整验收未通过（模型={ready}；出口={reason}）。"
-              "可先用 start --claude-live-test 明示有限采证模式。", file=sys.stderr)
-        return 2
-    codex = hub.service_snapshot("codex",
-        hub.read_json(hub.STATE_DIR.parent / "desktop-guard" / "state.json"),
-        running=hub.mutex_running(hub.SERVICE_MUTEXES["codex"]))
-    if codex["status"] != "PROTECTED":
-        print("拒绝日常自启安装：Codex 尚无新鲜的模型与工具出口完整验收状态。", file=sys.stderr)
+    live_test = ("claude" in enabled and hub.mutex_running(hub.MUTEX)
+                 and bool(hub.read_json(hub.STATE_DIR / "state.json").get("claude_live_test")))
+    for name in enabled:
+        service = hub.current_service(name, live_test=live_test)
+        if service["status"] != "PROTECTED":
+            print(f"{name} 当前为 {service['status']}，未通过完整验收，未安装登录自启。", file=sys.stderr)
+            return 2
+    if enabled != [name for name in hub.SERVICE_DIRS if hub.service_enabled(name)]:
+        print("验收期间客户端开关发生变化，未安装登录自启。", file=sys.stderr)
         return 2
     # PowerShell registers an interactive per-user task with failure recovery.
     script = ROOT / "scripts" / "install_guard_hub.ps1"
@@ -134,6 +154,9 @@ def main() -> int:
     sub.add_argument("--json", action="store_true")
     for name in ("stop", "watch", "build", "install", "uninstall"):
         subs.add_parser(name)
+    for name in ("enable", "disable"):
+        sub = subs.add_parser(name, help="单独启用/关闭某一客户端防护，配置跨守护重启保留")
+        sub.add_argument("client", choices=tuple(hub.SERVICE_SCRIPTS))
     args = parser.parse_args()
     choice = args.command or "start"
     if choice == "run":
@@ -144,6 +167,8 @@ def main() -> int:
         return status(args.json)
     if choice == "stop":
         return stop()
+    if choice in ("enable", "disable"):
+        return configure_service(args.client, choice == "enable")
     if choice == "watch":
         if not hub.mutex_running(hub.MONITOR_MUTEX):
             hub.Hub().launch("monitor")

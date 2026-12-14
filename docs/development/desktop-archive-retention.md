@@ -1,13 +1,30 @@
 # 桌面 DLP 加密归档的七天清理
 
-`EncryptedRequestArchive` 将完整模型请求和附件快照以 AES-GCM 加密落盘，密钥由当前 Windows 用户的 DPAPI 保护。归档记录内的创建时间经过认证；`read()` 在记录满七天后拒绝读取。`prune()` 只按**经过认证的创建时间**删除有效的过期记录，避免文件修改时间被改旧时提前删除新记录；已损坏且文件修改时间超过七天的记录也会清理。`dry_run=True` 只计数，不删除。
+`EncryptedRequestArchive` 将模型请求、附件和工具命令快照以 AES-GCM 加密落盘，密钥由归档所属 Windows 账户的 DPAPI 保护。默认保留七天。认证后的创建时间满七天时，`read()` 立即拒绝读取，文件即使尚未清除也不能授权附件引用。未来时间同样拒绝。所有维护入口共用同一套预检和删除前复核逻辑。
 
-`scripts/prune_desktop_dlp_archives.py` 为闲置期清理提供独立入口。它默认只读，仅扫描本仓库 `runs/` 下指定目录中的 `encrypted-archive`，核对当前用户 SID、目录范围、DPAPI 密钥和链接类型，输出目录数、记录数及过期数，不输出正文、记录 ID 或摘要。明确传入 `--prune` 才执行删除。例如当前桌面实验的只读预检：
+## 管理员预览
 
-```powershell
-.venv\Scripts\python.exe scripts\prune_desktop_dlp_archives.py --root runs\desktop-current --expected-sid 'S-1-5-21-2341826845-1812322924-2265560838-1001'
-```
+在仓库根目录以归档所属账户运行。下列命令只读，两个范围分开处理。可以用 `--resident claude` 或 `--resident codex` 只看一端。
 
-`scripts/register_desktop_archive_prune.ps1` 默认只预检；`-Install` 才以当前用户的交互令牌注册每小时及登录时运行的计划任务。它不会请求或保存账户密码。2026 年 11 月 4 日，已在当前 `zbn` 账户安装 `Transpect-Desktop-DLP-Archive-Prune-1001`，随后按 SID、执行文件、参数、工作目录和触发器重新核验为 `VerifiedInstalled`。手动触发一次后，任务返回码为 0；只读复查找到 2 个归档目录、12 条记录、0 条过期记录，没有删除文件。首次注册时 Windows 将完整账户名规范化为 `zbn`，旧校验因此误报失败；脚本已改为解析任务主体 SID，重复运行只核验现有任务，不重复注册。[Windows 计划任务触发器](https://learn.microsoft.com/en-us/powershell/module/scheduledtasks/new-scheduledtasktrigger)支持重复间隔。
+~~~powershell
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+.\.venv\Scripts\python.exe scripts\prune_desktop_dlp_archives.py --resident all --expected-sid $sid --max-bytes 1073741824 --min-free-bytes 2147483648
+.\.venv\Scripts\python.exe scripts\prune_desktop_dlp_archives.py --root .\runs\desktop-current --expected-sid $sid
+~~~
 
-即使安装每小时任务，物理删除也可能晚于精确七天到期时间：最长通常延迟一个运行间隔，注销、关机、任务失败或没有交互会延长延迟。逻辑读取限制仍在七天时生效；若制度要求到期时刻立刻物理删除，需要持续运行且受监控的独立清理服务。现用桌面实验中归档与 Agent 同属一个 Windows 用户，DPAPI 不构成对同用户进程的访问隔离；生产部署仍须独立控制账户和经过验收的权限边界。
+- 常驻范围只发现当前用户 LocalAppData 中 `TranspectTrace/{claude-guard,desktop-guard}/runs/YYYYMMDD-HHMMSS/archive`。未确认退出、状态缺失、比状态所指更新的运行目录，或存在未完成写入的目录，均跳过。跳过记录计入数量和字节，未认证其年龄。状态文件有重复字段、记录的启动时间晚于本机当前时间或起止时间矛盾时，维护会停止。状态格式错误、路径越界、链接、密钥缺失等也会停止维护。
+- 仓库范围由 `--root` 选定，在仓库 `runs` 内递归查找 `encrypted-archive`。旧桥接实验目录没有常驻状态文件，维护应安排在对应实验停止后，存在未完成写入时会跳过。
+- 报告只含计数、密文字节、最老闲置记录年龄、可清理字节、容量提示等汇总信息。空间告警不会提前删除。管理员确认范围、闲置状态与预览结果后，显式追加 `--prune` 才会执行。执行时重新预检全部目录，删除每条记录前再认证时间并复核活动状态、目录、密钥和记录身份。中途失败立即停止，已完成的删除计入报告，无法回滚。建议在专用账户下独占维护窗口，路径复核不能替代系统访问控制。
+
+## 损坏告警与保留责任
+
+不能通过认证或解码的记录计入 `invalid_records`，时间超前的记录计入 `future_records`。两类记录都原地保留，文件修改时间不作为删除依据。任一类告警会阻止本批次删除，预览报告 `status=blocked`，即使其他记录已经到期也会保留。程序返回码为 2。活动目录未做内容检查，不能将跳过解释为完整性通过。
+
+归档管理员负责排查时钟、账户、密钥及存储完整性，按组织授权流程保留证据、隔离或恢复异常项，再次运行预览确认。维护程序不会自动搬移、修复、覆盖或按文件时间删除损坏项。状态缺失或长期跳过、超期积压及维护失败同样需要跟进。
+
+## 旧部署迁移
+
+- 旧桥接器启动和处理请求时只回收内存中的过期授权，不再执行磁盘清理。历史归档维护失败不阻断无关请求。当前归档写入或所引用的文件验证失败仍拒绝放行。
+- 归档管理员负责安排物理清理。现有 `register_desktop_archive_prune.ps1` 任务默认只覆盖 `runs/desktop-current`。使用第二种旧桥接布局的部署还需单独预览并维护 `--root .\runs\desktop-backend-lab`。自选输出目录按实际归属配置。常驻范围需另行安排。本次变更未新增系统任务，也未扩大已有任务授权范围。
+- 在仓库外自行保存的旧归档由所属账户在停写后显式维护。用 `EncryptedRequestArchive(directory, create=False)` 打开已有目录。`prune()` 默认只预览，原先依赖无参数删除的调用方须改为显式 `prune(dry_run=False)`。也可用 `plan_retention()` 获取计数。遇到完整性告警，`prune()` 抛出 `ArchiveIntegrityError`。
+- 物理清理延迟受维护间隔、注销、关机、写入活动及失败重试影响。需要准点物理删除的环境须另行部署受监控的清理服务。同一 Windows 用户下的 Agent 和归档之间没有 DPAPI 账户隔离，生产部署仍须独立账户和经验证的权限边界。

@@ -1,12 +1,13 @@
 """Local deterministic text detectors and versioned exact registration index."""
 from __future__ import annotations
 import hashlib,re,time
+from dataclasses import dataclass, field
 from typing import Literal
-from pathlib import Path
 from pydantic import Field,PrivateAttr,model_validator
 from .models import Record,DetectionFinding
 from transpect_trace.guard.detection import (checked_text, detect_rules, inspection_text,
-                                            normalize_registered_text, MAX_TEXT_BYTES)
+                                            normalize_registered_text)
+from transpect_trace.guard.detection import MAX_TEXT_BYTES as MAX_TEXT_BYTES
 
 VERSION='text-detectors/2'
 
@@ -74,6 +75,93 @@ class Registration(Record):
                 raise ValueError('invalid rolling fingerprint prefilter')
         return self
 
+class FingerprintDeadline(TimeoutError, ValueError):
+    """Compatible with legacy ValueError handlers and the inspection deadline."""
+
+
+def _check_time(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise FingerprintDeadline("fingerprint deadline exceeded")
+
+
+@dataclass(slots=True)
+class _Bucket:
+    """Reverse maps for one window width. No request text or offsets retained."""
+    sha: dict[str, set[int]] = field(default_factory=dict)
+    tags: dict[int, set[int]] = field(default_factory=dict)
+    legacy: set[int] = field(default_factory=set)
+    owners: set[int] = field(default_factory=set)
+
+    def add(self, index, hashes, rolling):
+        self.owners.add(index)
+        for digest in hashes:
+            self.sha.setdefault(digest, set()).add(index)
+        if rolling:
+            for tag in rolling:
+                self.tags.setdefault(int(tag, 16), set()).add(index)
+        else:
+            self.legacy.add(index)
+
+
+def _compile(rows, normalized: bool) -> dict[int, _Bucket]:
+    plan: dict[int, _Bucket] = {}
+    count = 0
+    for index, row in enumerate(rows):
+        chunks = row.normalized_chunks if normalized else row.chunks
+        rolling = row.normalized_rolling if normalized else row.rolling
+        for size, hashes in chunks.items():
+            count += len(hashes)
+            if count > 1_048_576:
+                raise ValueError("fingerprint capacity exceeded")
+            plan.setdefault(size, _Bucket()).add(index, hashes, rolling.get(size))
+    return plan
+
+
+def _scan(text, plan, eligible, deadline):
+    """Traverse each width once, confirming candidate windows with SHA-256."""
+    found = set()
+    length = len(text)
+    if len(plan) > 32 or length * max(1, len(plan)) > 64 * 1024 * 1024:
+        raise ValueError("fingerprint work budget exceeded")
+    for size, bucket in plan.items():
+        _check_time(deadline)
+        remaining = (bucket.owners & eligible) - found
+        if not remaining or length < size:
+            continue
+        legacy = bucket.legacy & remaining
+        if legacy and length * size > 32 * 1024 * 1024:
+            raise ValueError("legacy fingerprint work budget exceeded; rebuild the index for large fields")
+        factor = pow(_BASE, size-1, 1 << 64)
+        rolling = int(_rolling(text[:size]), 16)
+        tags = bucket.tags
+        exhausted = set()
+        confirmed_bytes = 0
+        for offset in range(length-size+1):
+            if not offset % 4096:
+                _check_time(deadline)
+            if legacy or (rolling in tags and rolling not in exhausted):
+                confirmed_bytes += size
+                if confirmed_bytes > 64 * 1024 * 1024:
+                    raise ValueError("fingerprint candidate budget exceeded")
+                digest = hashlib.sha256(text[offset:offset+size].encode()).hexdigest()
+                owners = bucket.sha.get(digest)
+                if owners:
+                    candidates = tags.get(rolling, set())
+                    matches = owners & (legacy | candidates) & remaining
+                    found.update(matches)
+                    remaining.difference_update(matches)
+                    legacy.difference_update(matches)
+                    if not remaining:
+                        break
+                    if candidates and candidates.isdisjoint(remaining):
+                        exhausted.add(rolling)
+            end = offset + size
+            if end < length:
+                rolling = ((rolling - ord(text[offset]) * factor) * _BASE + ord(text[end])) & _MASK
+    _check_time(deadline)
+    return found
+
+
 class ContentIndex(Record):
     schema_version: Literal['transpect.protect.content-index/1.0']='transpect.protect.content-index/1.0'
     version: str=Field(min_length=1,max_length=127)
@@ -81,11 +169,34 @@ class ContentIndex(Record):
     # Optional registration-time snapshots stay in this process only. Serialized
     # hash-only indexes remain portable and use the bounded hash matcher instead.
     _runtime_chunks: dict[str,tuple[list[str],list[str]]]=PrivateAttr(default_factory=dict)
+    _snapshot: tuple[Registration, ...] = PrivateAttr(default=())
+    _raw: dict[int, _Bucket] = PrivateAttr(default_factory=dict)
+    _normalized: dict[int, _Bucket] = PrivateAttr(default_factory=dict)
+    _variants: set[int] = PrivateAttr(default_factory=set)
+    _digest: str = PrivateAttr(default="")
+    _version: str = PrivateAttr(default="")
+
+    @property
+    def cache_identity(self) -> str:
+        # Replace the index as a unit. Do not use a plan after an in-place edit.
+        if (self.version != self._version or len(self.registrations) != len(self._snapshot)
+                or any(row != saved for row, saved in zip(self.registrations, self._snapshot))):
+            raise ValueError("content index changed after publication")
+        return self._digest
 
     @model_validator(mode='after')
     def unique_registration_ids(self):
         identifiers=[row.registration_id for row in self.registrations]
         if len(identifiers)!=len(set(identifiers)):raise ValueError('duplicate registration identity')
+        self._snapshot = tuple(row.model_copy(deep=True) for row in self.registrations)
+        self._raw = _compile(self._snapshot, False)
+        self._variants = {i for i, row in enumerate(self._snapshot)
+                          if row.normalized_chunks and row.normalized_chunks != row.chunks}
+        self._normalized = (_compile(self._snapshot, True) if any(
+            row.normalized_chunks != row.chunks or row.rolling != row.normalized_rolling
+            for row in self._snapshot) else self._raw)
+        self._version = self.version
+        self._digest = hashlib.sha256(self.model_dump_json().encode("utf-8")).hexdigest()
         return self
 
     @classmethod
@@ -114,40 +225,41 @@ class ContentIndex(Record):
                 [text[offset:offset+chunk_size] for offset in range(0,len(text),chunk_size) if len(text[offset:offset+chunk_size])>=32],
                 [normalized[offset:offset+chunk_size] for offset in range(0,len(normalized),chunk_size) if len(normalized[offset:offset+chunk_size])>=32])
         index=cls(version=version,registrations=rows)
-        index._runtime_chunks=runtime_chunks
+        if sum(len(raw) for raw, _ in runtime_chunks.values()) <= 8:
+            index._runtime_chunks=runtime_chunks
         return index
 
     def matches(self,text):
         for row,_ in self.matches_with_methods(text):yield row
 
     def matches_with_methods(self,text,*,deadline=None):
-        # Index requests remain bounded; never allocate a hash set per position.
+        if deadline is None:
+            deadline = time.monotonic() + 1.25
+        _check_time(deadline)
         checked_text(text)
-        lengths={size for r in self.registrations for size in r.chunks}
-        if len(lengths)>32 or len(text)*max(1,len(lengths))>64*1024*1024:
-            raise ValueError('fingerprint work budget exceeded')
-        normalized=None
-        if deadline is None:deadline=time.monotonic()+1.25
-        for row in self.registrations:
-            if time.monotonic()>deadline:raise ValueError('fingerprint deadline exceeded')
-            runtime=self._runtime_chunks.get(row.registration_id)
-            if runtime:
-                def contains(chunks,value):
-                    for chunk in chunks:
-                        if time.monotonic()>deadline:raise ValueError('fingerprint deadline exceeded')
-                        if chunk in value:return True
-                    return False
-                if contains(runtime[0],text):yield row,'exact';continue
-                if normalized is None:normalized=normalize_registered_text(text)
-                if (normalized!=text or runtime[1]!=runtime[0]) and contains(runtime[1],normalized):yield row,'normalized_bom_crlf'
-                continue
-            if any(_has_fingerprint(text,size,wanted,row.rolling.get(size),deadline) for size,wanted in row.chunks.items()):
-                yield row,'exact';continue
-            if row.normalized_chunks:
-                if normalized is None:normalized=normalize_registered_text(text)
-                if normalized==text and row.normalized_chunks==row.chunks:continue
-                if any(_has_fingerprint(normalized,size,wanted,row.normalized_rolling.get(size),deadline) for size,wanted in row.normalized_chunks.items()):
-                    yield row,'normalized_bom_crlf'
+        self.cache_identity  # reject a mutated snapshot before returning any hit
+        if not self._snapshot:
+            return
+        normalized = normalize_registered_text(text)
+        exact, canonical = set(), set()
+        if self._runtime_chunks:
+            for index, row in enumerate(self._snapshot):
+                _check_time(deadline)
+                raw, norm = self._runtime_chunks[row.registration_id]
+                if any(chunk in text for chunk in raw):
+                    exact.add(index)
+                elif (normalized != text or norm != raw) and any(chunk in normalized for chunk in norm):
+                    canonical.add(index)
+        else:
+            eligible = set(range(len(self._snapshot)))
+            exact = _scan(text, self._raw, eligible, deadline)
+            pending = (eligible if normalized != text else self._variants) - exact
+            if pending:
+                canonical = _scan(normalized, self._normalized, pending, deadline)
+        _check_time(deadline)
+        for index in sorted(exact | canonical):
+            yield self.registrations[index], "exact" if index in exact else "normalized_bom_crlf"
+
 
 def detect(fields,index=None,*,pii_rules=False):
     findings=[]

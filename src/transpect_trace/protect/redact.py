@@ -9,7 +9,11 @@ never leave sensitive bytes on the wire.
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
+import hashlib
 import json
+
+from transpect_trace.observe.semantics import _RequestJSON
 
 _REDACT_TEXT = "<已脱敏:{rules}>"
 
@@ -96,6 +100,46 @@ def redact_raw_json(raw: bytes, targets: list[tuple[str, tuple[str, ...]]], *,
     string (or a text block with a string ``text`` field) cannot be safely
     rewritten at this layer and must be denied by the caller.
     """
+    return _redact_request(_RequestJSON(raw), targets, strings_only=strings_only).raw
+
+
+_Span = tuple[int, int, tuple[str, ...]]
+
+
+def _apply_spans(raw: bytes, spans: tuple[_Span, ...]) -> bytes:
+    result = bytearray(raw)
+    previous = 0
+    for start, end, rules in spans:
+        if start < previous or not 0 <= start <= end <= len(raw):
+            raise ValueError("overlapping or invalid redaction targets")
+        width = end - start
+        fitted = placeholder_fit(rules, width)
+        replacement = json.dumps(fitted, ensure_ascii=False)[1:-1].encode("utf-8")
+        if len(replacement) != width:
+            raise ValueError("redaction changed JSON token length")
+        result[start:end] = replacement
+        previous = end
+    return bytes(result)
+
+
+@dataclass(frozen=True, slots=True)
+class RedactionProof:
+    """Replay only the verified replacement. Never retain a previous request's text."""
+
+    spans: tuple[_Span, ...]
+    cleaned_sha256: str
+
+    def restore(self, raw: bytes) -> str:
+        cleaned = _apply_spans(raw, self.spans)
+        if not self.spans or hashlib.sha256(cleaned).hexdigest() != self.cleaned_sha256:
+            raise ValueError("redaction replay mismatch")
+        return cleaned.decode("utf-8")
+
+
+def _redact_request(document: _RequestJSON, targets: list[tuple[str, tuple[str, ...]]], *,
+                    strings_only: bool = False,
+                    proofs: list[RedactionProof] | None = None) -> _RequestJSON:
+    raw, parsed = document.raw, document.body
     spans: dict[tuple[str, ...], tuple[int, int]] = {}
     size = len(raw)
 
@@ -117,7 +161,7 @@ def redact_raw_json(raw: bytes, targets: list[tuple[str, tuple[str, ...]]], *,
                 pos += 1
         raise ValueError("unterminated JSON string")
 
-    def scan(pos: int, path: tuple[str, ...]) -> int:
+    def scan(pos: int, path: tuple[str, ...], node) -> int:
         pos = space(pos)
         if pos >= size:
             raise ValueError("truncated JSON")
@@ -126,37 +170,34 @@ def redact_raw_json(raw: bytes, targets: list[tuple[str, tuple[str, ...]]], *,
             end = string(pos)
             spans[path] = (pos, end)
             return end
-        if first == 123:
+        if first == 123 and isinstance(node, dict):
+            # The validated decoder preserves key order and rejects duplicate
+            # keys. Walk those keys alongside the original escaped byte spans.
             pos = space(pos + 1)
-            if pos < size and raw[pos] == 125:
-                return pos + 1
-            while True:
+            for index, (key, child) in enumerate(node.items()):
+                if index:
+                    if pos >= size or raw[pos] != 44:
+                        raise ValueError("expected JSON comma")
+                    pos = space(pos + 1)
                 end = string(pos)
-                key = json.loads(raw[pos:end])
                 pos = space(end)
                 if pos >= size or raw[pos] != 58:
                     raise ValueError("expected JSON colon")
-                pos = scan(pos + 1, path + (key,))
-                pos = space(pos)
-                if pos < size and raw[pos] == 125:
-                    return pos + 1
-                if pos >= size or raw[pos] != 44:
-                    raise ValueError("expected JSON comma")
-                pos = space(pos + 1)
-        if first == 91:
+                pos = space(scan(pos + 1, path + (key,), child))
+            if pos >= size or raw[pos] != 125:
+                raise ValueError("expected JSON object end")
+            return pos + 1
+        if first == 91 and isinstance(node, list):
             pos = space(pos + 1)
-            if pos < size and raw[pos] == 93:
-                return pos + 1
-            index = 0
-            while True:
-                pos = scan(pos, path + (str(index),))
-                index += 1
-                pos = space(pos)
-                if pos < size and raw[pos] == 93:
-                    return pos + 1
-                if pos >= size or raw[pos] != 44:
-                    raise ValueError("expected JSON comma")
-                pos = space(pos + 1)
+            for index, child in enumerate(node):
+                if index:
+                    if pos >= size or raw[pos] != 44:
+                        raise ValueError("expected JSON comma")
+                    pos = space(pos + 1)
+                pos = space(scan(pos, path + (str(index),), child))
+            if pos >= size or raw[pos] != 93:
+                raise ValueError("expected JSON array end")
+            return pos + 1
         end = pos
         while end < size and raw[end] not in b",}] \t\r\n":
             end += 1
@@ -184,10 +225,9 @@ def redact_raw_json(raw: bytes, targets: list[tuple[str, tuple[str, ...]]], *,
                 return paths
         raise ValueError(f"unredactable node at {path}")
 
-    parsed = json.loads(raw)
-    if space(scan(0, ())) != size:
+    if space(scan(0, (), parsed)) != size:
         raise ValueError("trailing JSON")
-    changes: list[tuple[int, int, bytes]] = []
+    changes: list[_Span] = []
     for location, rules in targets:
         parts = [part for part in location.split("/") if part]
         if not parts:
@@ -197,19 +237,12 @@ def redact_raw_json(raw: bytes, targets: list[tuple[str, tuple[str, ...]]], *,
             raise ValueError("history target is not a single text field")
         for text_path in text_paths(node, tuple(parts)):
             start, end = spans[text_path]
-            width = end - start - 2
-            fitted = placeholder_fit(rules, width)
-            replacement = json.dumps(fitted, ensure_ascii=False)[1:-1].encode("utf-8")
-            if len(replacement) != width:
-                raise ValueError("redaction changed JSON token length")
-            changes.append((start + 1, end - 1, replacement))
-    changes.sort()
-    if any(left[1] > right[0] for left, right in zip(changes, changes[1:])):
-        raise ValueError("overlapping redaction targets")
-    result = bytearray(raw)
-    for start, end, replacement in changes:
-        result[start:end] = replacement
-    if len(result) != len(raw):
-        raise ValueError("redaction changed wire length")
-    json.loads(result)
-    return bytes(result)
+            changes.append((start + 1, end - 1, rules[:3]))
+    ordered = tuple(sorted(changes))
+    cleaned = _RequestJSON(_apply_spans(raw, ordered))
+    # The new bytes must pass validation independently, even for callers
+    # outside the collector. The subsequent item check reuses this parse.
+    _ = cleaned.body
+    if proofs is not None:
+        proofs.append(RedactionProof(ordered, cleaned.sha256))
+    return cleaned

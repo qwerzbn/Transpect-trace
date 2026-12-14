@@ -60,7 +60,7 @@ try {
     $layout.Padding = New-Object System.Windows.Forms.Padding(22)
     $layout.RowCount = 6
     $layout.ColumnCount = 1
-    foreach ($height in @(48, 42, 100, 100, 0, 44)) {
+    foreach ($height in @(48, 42, 100, 120, 0, 44)) {
         $style = New-Object System.Windows.Forms.RowStyle
         if ($height -eq 0) { $style.SizeType = 'Percent'; $style.Height = 100 }
         else { $style.SizeType = 'Absolute'; $style.Height = $height }
@@ -143,8 +143,14 @@ try {
                 return
             }
             Recover-Hub $state
-            $stale = $age -gt 10 -or $state.status -ne 'RUNNING'
+            $stale = $age -lt 0 -or $age -gt 10 -or $state.status -ne 'RUNNING'
             $health.Text = if ($stale) { '守护心跳中断或正在停止；请检查状态，不能视为正在防护。' }
+                           elseif ($state.services.codex.enabled -eq $false -and $state.services.claude.enabled -eq $false) {
+                               '两个客户端的防护均已手动关闭。'
+                           }
+                           elseif ($state.services.codex.enabled -eq $false -or $state.services.claude.enabled -eq $false) {
+                               '按客户端配置运行 · 部分防护已手动关闭 · 下方显示实际状态。'
+                           }
                            elseif (-not $state.services.codex.running -or -not $state.services.claude.running) {
                                '部分守护正在启动或恢复；下方显示实际状态。'
                            } else { "双守护运行中  ·  更新 $($state.updated_at)  ·  完整保护以逐项验收为准" }
@@ -152,15 +158,31 @@ try {
             $grid.Rows.Clear()
             foreach ($name in @('codex', 'claude')) {
                 $service = $state.services.$name
-                $shown = if ($stale) { 'STALE / 状态未确认' } else { [string]$service.status }
+                $shown = if ($stale) { 'STALE / 状态未确认' }
+                         elseif ($service.status -eq 'DISABLED') { 'DISABLED / 已关闭' }
+                         else { [string]$service.status }
                 $friendly = if ($name -eq 'codex') { 'Codex 桌面端' } else { 'Claude Code CLI' }
-                $mode = if ($name -eq 'claude' -and $state.claude_live_test) { ' · 固定版实验采证' } else { '' }
-                $labels[$name].Text = "$friendly    $shown$mode`n模型：$($service.coverage.reason)`n工具出口：$($service.egress.reason)"
+                $mode = if ($service.experimental) { ' · 实验采证' } else { '' }
+                $lines = @("$friendly    $shown$mode")
+                if (-not $stale -and $service.enabled) {
+                    $lines += "模型路径   $($service.coverage.reason)"
+                    if ($name -eq 'claude') {
+                        $lines += "进程内双层   $($service.dual_layer.reason)"
+                    }
+                    $lines += "工具出口   $($service.egress.reason)"
+                }
+                $labels[$name].Text = $lines -join [Environment]::NewLine
                 $labels[$name].ForeColor = [System.Drawing.ColorTranslator]::FromHtml($(if ($stale -or $service.status -in @('OFFLINE','ATTENTION','STALE')) { '#FF9C9C' } elseif ($service.status -eq 'PROTECTED') { '#A3E8B6' } else { '#F3D18D' }))
                 foreach ($process in $service.processes) {
                     $rowState = if ($stale) { 'STALE' } else { [string]$process.state }
                     $counts = "$($process.requests) / $($process.allowed) / $($process.denied)"
-                    [void]$grid.Rows.Add($friendly, [string]$process.pid, $rowState, $counts, [string]$process.detail)
+                    $attachment = if ($stale) { '心跳过期，接管状态未确认' }
+                                  elseif ($process.attached) { "接入于 $($process.attached_at)" }
+                                  else { '未确认接管' }
+                    $detail = if ($stale) { $attachment } else {
+                        "$($process.version)   $attachment`n$($process.detail)".Trim()
+                    }
+                    [void]$grid.Rows.Add($friendly, [string]$process.pid, $rowState, $counts, $detail)
                 }
                 if ($service.recovery_error) {
                     [void]$grid.Rows.Add($friendly, '-', 'RECOVERY', '-', [string]$service.recovery_error)

@@ -18,3 +18,8 @@ runs/
 /deploy/frida/*.so
 /deploy/validation/local-evidence.json
 /reports/
+# Per-machine MCP workbench, excluded from the public release inventory.
+/.mcp.json
+/scripts/local_workbench_mcp.py
+/scripts/local_workbench_mcp.ps1
+/scripts/local-workbench-requirements.txt

@@ -23,6 +23,7 @@ from datetime import datetime
 import difflib
 import hashlib
 import json
+import math
 import mmap
 import os
 from pathlib import Path
@@ -39,11 +40,14 @@ import threading
 import time
 from typing import Callable, Sequence
 import urllib.request
+import uuid
 import zipfile
+
+from .atomic_json import write_json as _atomic_write_json
 
 
 AUTO_ADAPT_SCHEMA = "transpect.claude-guard.auto-adapted/1.0"
-AUTO_ADAPT_SUITE_VERSION = "claude-auto-adapt/2"
+AUTO_ADAPT_SUITE_VERSION = "claude-auto-adapt/3"
 DEFAULT_SYMBOL_PATTERN = r"NewSocketHandler.*(?:5write|::write).*bun_http"
 SIGNATURE_LENGTHS = (16, 32, 64, 96)
 KNOWN_BUN_TAGS = {
@@ -64,6 +68,143 @@ VERIFY_CASES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("dual_layer_egress", "scripts/probe_claude_dual_layer.py", ()),
 )
 AUTO_ADAPT_CASE_COUNT = len(VERIFY_CASES)
+
+
+def capability_for_hooks(hooks: dict) -> str:
+    names = set(hooks)
+    if {"ssl_write", "err_put_error", "tls_seal_record"} <= names and "request" not in names:
+        return "dual_layer"
+    if "request" in names and not names.intersection(("ssl_write", "err_put_error", "tls_seal_record")):
+        return "model_only"
+    raise ValueError("incomplete or ambiguous Claude pin")
+
+
+def required_cases(capability: str) -> tuple:
+    if capability == "dual_layer":
+        return VERIFY_CASES
+    if capability == "model_only":
+        return tuple(case for case in VERIFY_CASES if case[0] != "dual_layer_egress")
+    raise ValueError("unknown Claude capability")
+
+
+def read_report(text: str) -> dict:
+    """One JSON object only. A log string, repeated field or second report is ambiguous."""
+    def unique(pairs):
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return record
+
+    def invalid(_):
+        raise ValueError("invalid JSON number")
+
+    report = json.loads(text, object_pairs_hook=unique, parse_constant=invalid)
+    if not isinstance(report, dict):
+        raise ValueError("expected JSON object")
+    return report
+
+
+def _count(value, minimum=0) -> bool:
+    return type(value) is int and value >= minimum
+
+
+def _probe_checks(name: str, report: dict) -> dict:
+    """Validate probe-specific outcomes. Persist only counters, hashes and decisions."""
+    if (not isinstance(report, dict) or report.get("result") != "PASS"
+            or any(k in report for k in ("error", "stage", "skipped", "failed"))
+            or report.get("mode", "") == "legacy_skipped"):
+        raise ValueError("missing or unsuccessful check")
+    sensitive = "SENSITIVE_OR_AMBIGUOUS_CONTENT"
+    if name in ("abi_session", "scenario4_tool_result", "scenario4_block_continue", "scenario5_base64"):
+        expected = ["allow", "deny"]
+        if name in ("abi_session", "scenario4_block_continue"):
+            expected.append("allow")
+        count = expected.count("allow")
+        bodies = report.get("sink_bodies")
+        if (report.get("test") != name or report.get("decisions") != expected
+                or report.get("denial_reasons") != [sensitive]
+                or not _count(report.get("post_count")) or report["post_count"] != count
+                or not isinstance(bodies, list) or len(bodies) != count
+                or any(not isinstance(b, dict) or type(b.get("marker_offset")) is not int
+                       or b["marker_offset"] != -1 for b in bodies)):
+            raise ValueError("unexpected multi-turn result")
+        checks = {"test": name, "result": "PASS", "decisions": expected, "post_count": count,
+                  "denial_reasons": [sensitive],
+                  "sink_bodies": [{"marker_offset": -1} for _ in bodies]}
+        if count == 2:
+            errors = [False, True, False] if name == "abi_session" else [True, False]
+            turns = report.get("turn_results")
+            if (not isinstance(turns, list) or len(turns) != len(errors)
+                    or any(not isinstance(turn, dict) or not isinstance(turn.get("result"), dict)
+                           or turn["result"].get("is_error") is not expected_error
+                           for turn, expected_error in zip(turns, errors))):
+                raise ValueError("missing evidence of post-denial recovery")
+            checks["turn_results"] = [{"result": {"is_error": value}} for value in errors]
+        return checks
+    if report.get("case") != name:
+        raise ValueError("wrong probe case")
+    if name == "dual_layer_egress":
+        native = report.get("c_selftest")
+        positive = ("plain_http_allow_posts", "mcp_benign_origin_hits")
+        negative = ("plain_http_deny_origin_posts", "mcp_url_exfil_origin_hits")
+        if (report.get("mode") != "boringssl_winsock_dual_layer"
+                or not isinstance(native, dict) or native.get("result") != "PASS"
+                or not _count(native.get("checks")) or native["checks"] != 5
+                or any(not _count(report.get(k), 1) for k in positive)
+                or any(not _count(report.get(k)) or report[k] != 0 for k in negative)):
+            raise ValueError("dual layer evidence incomplete")
+        return {"case": name, "result": "PASS", "mode": report["mode"],
+                "c_selftest": {"result": "PASS", "checks": 5},
+                **{k: report[k] for k in positive + negative}}
+    size = report.get("upstream_app_bytes")
+    if not _count(size):
+        raise ValueError("missing upstream counter")
+    if name == "gzip_exact":
+        if (not _count(report.get("cases")) or report["cases"] != 4 or size != 0
+                or report.get("decision") != "allow"):
+            raise ValueError("incomplete gzip checks")
+        return {k: report[k] for k in ("case", "result", "decision", "cases", "upstream_app_bytes")}
+    allow = name.endswith("_allow")
+    digest = report.get("audit_sha256")
+    offset, length = report.get("marker_offset"), report.get("body_bytes")
+    if (report.get("decision") != ("allow" if allow else "deny")
+            or report.get("reason") != ("REQUIRED_CHECKS_COMPLETE" if allow else sensitive)
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+            or digest != report.get("archive_sha256")
+            or not _count(offset) or not _count(length, 1) or offset >= length
+            or (name.startswith("long_") and offset <= 32768)
+            or (name.startswith("short_") and length > 32768)
+            or (allow and (not size or report.get("upstream_sha256") != digest))
+            or (not allow and (size or report.get("upstream_sha256") is not None))):
+        raise ValueError("inconsistent request evidence")
+    return {k: report.get(k) for k in ("case", "result", "decision", "reason", "body_bytes", "marker_offset",
+                                       "audit_sha256", "archive_sha256", "upstream_sha256",
+                                       "upstream_app_bytes")}
+
+
+def verified_rows(rows: list, capability: str, identity: dict) -> bool:
+    expected = required_cases(capability)
+    if len(rows) != len(expected):
+        return False
+    for row, (name, script, args) in zip(rows, expected):
+        if (not isinstance(row, dict)
+                or set(row) != {"name", "script", "args", "elapsed_s", "exit_code", "checks", "identity",
+                                "error_tail", "result"}
+                or row.get("identity") != identity
+                or type(row.get("elapsed_s")) not in (float, int)
+                or not 0 <= row["elapsed_s"] < math.inf
+                or row.get("name") != name or row.get("script") != script
+                or row.get("args") != list(args) or row.get("result") != "PASS"
+                or not _count(row.get("exit_code")) or row["exit_code"] != 0
+                or row.get("error_tail") != []):
+            return False
+        try:
+            if _probe_checks(name, row.get("checks")) != row["checks"]:
+                return False
+        except ValueError:
+            return False
+    return True
+
 
 _HEX_RE = re.compile(r"0x[0-9a-f]+|\b\d+\b")
 _MAP_LINE_RE = re.compile(r"^ 0001:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{16})\s")
@@ -1227,6 +1368,8 @@ _TRANSIENT_PROBE_ERRORS = (
 def _run_probe_case(script: str, extra_args: Sequence[str], *,
                     binary: Path, pin_path: Path, root: Path,
                     timeout_s: float = 150.0) -> dict:
+    name = next(n for n, path, args in VERIFY_CASES
+                if (path, args) == (script, tuple(extra_args)))
     cmd = [sys.executable, str(root / script), "--binary", str(binary), *extra_args]
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
@@ -1246,18 +1389,21 @@ def _run_probe_case(script: str, extra_args: Sequence[str], *,
                     "error_tail": ["timeout"]}
         elapsed = round(time.monotonic() - began, 2)
         combined = proc.stdout + "\n" + proc.stderr
-        tail = [line.strip() for line in combined.splitlines() if line.strip()][-6:]
-        passed = proc.returncode == 0 and any(
-            '"result": "PASS"' in line or '"result":"PASS"' in line
-            for line in proc.stdout.splitlines()
-        )
+        checks = {}
+        if type(proc.returncode) is int and proc.returncode == 0:
+            try:
+                checks = _probe_checks(name, read_report(proc.stdout))
+            except (ValueError, RecursionError):
+                pass
+        passed = bool(checks)
         last_row = {
             "script": script,
             "args": list(extra_args),
             "result": "PASS" if passed else "FAIL",
             "exit_code": proc.returncode,
             "elapsed_s": elapsed,
-            "error_tail": [] if passed else tail,
+            "checks": checks,
+            "error_tail": [] if passed else ["probe failed or returned inconsistent evidence"],
         }
         if passed:
             return last_row
@@ -1266,13 +1412,6 @@ def _run_probe_case(script: str, extra_args: Sequence[str], *,
             continue
         return last_row
     return last_row
-
-
-def _atomic_write_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
 
 
 def adapt_claude_binary(
@@ -1304,6 +1443,8 @@ def adapt_claude_binary(
         existing = svc.pin_for_binary(binary_sha, local_directory=local_pin_dir, root=root)
         if existing is not None:
             dll = svc.ensure_dll(existing, binary, root=root)
+            if not svc.verified_dll_matches(existing, dll):
+                raise ValueError("cached DLL differs from verified artifact")
             primary_hook = existing["hooks"].get("ssl_write") or existing["hooks"].get("request") or {}
             return AdaptResult(
                 success=True,
@@ -1347,8 +1488,11 @@ def adapt_claude_binary(
                 encoding="utf-8",
             )
             loaded = svc.load_pin(temp_pin_path)
+            capability = capability_for_hooks(loaded["hooks"])
+            sources = svc.auto_adapt_source_hashes(root)
             try:
                 dll = svc.ensure_dll(loaded, binary, root=root)
+                dll_sha = file_sha256(dll)
             except Exception as error:
                 attempts.append({"rva": primary_rva_hex, "tier": tier, "method": method,
                                  "error": f"ensure_dll failed: {type(error).__name__}: {error}"})
@@ -1356,10 +1500,12 @@ def adapt_claude_binary(
 
             results: list[dict] = []
             all_passed = True
-            for case_name, script, case_args in VERIFY_CASES:
+            for case_name, script, case_args in required_cases(capability):
                 row = _run_probe_case(script, case_args, binary=binary,
                                       pin_path=temp_pin_path, root=root)
                 row["name"] = case_name
+                row["identity"] = {"binary_sha256": binary_sha, "pin_core_sha256": loaded["_sha256"],
+                                   "dll_sha256": dll_sha}
                 results.append(row)
                 log(f"[Claude adapt]   [{row['result']}] {case_name} ({row['elapsed_s']}s)")
                 if row["result"] != "PASS":
@@ -1367,9 +1513,11 @@ def adapt_claude_binary(
                     break
 
             stamp_ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-            evidence_path = evidence_dir / f"{binary_sha[:12]}-{stamp_ts}.jsonl"
+            evidence_path = evidence_dir / f"{binary_sha[:12]}-{stamp_ts}-{uuid.uuid4().hex}.jsonl"
             evidence_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in results)
-            evidence_path.write_text(evidence_text, encoding="utf-8")
+            evidence_bytes = evidence_text.encode("utf-8")
+            with evidence_path.open("xb") as out:
+                out.write(evidence_bytes)
 
             if not all_passed:
                 failed_case = results[-1]
@@ -1380,9 +1528,6 @@ def adapt_claude_binary(
                 })
                 return None
 
-            sources = svc.auto_adapt_source_hashes(root)
-            evidence_sha = file_sha256(evidence_path)
-            dll_sha = file_sha256(dll)
             stamped = {
                 **candidate_pin_raw,
                 "auto_adapted": {
@@ -1392,11 +1537,13 @@ def adapt_claude_binary(
                     "tier": tier,
                     "method": method,
                     "detail": detail,
+                    "capability": capability,
                     "passed": len(results),
                     "failed": 0,
+                    "skipped": 0,
                     "cases": [row["name"] for row in results],
                     "evidence": evidence_path.name,
-                    "evidence_sha256": evidence_sha,
+                    "evidence_sha256": hashlib.sha256(evidence_bytes).hexdigest(),
                     "dll": dll.name,
                     "dll_sha256": dll_sha,
                     "pin_core_sha256": loaded["_sha256"],
@@ -1405,9 +1552,24 @@ def adapt_claude_binary(
                 },
             }
             pin_path = local_pin_dir / f"{version}-{binary_sha[:12]}.json"
+            pending = {**loaded, "auto_adapted": stamped["auto_adapted"]}
+            if capability == "model_only":
+                previous = svc.pin_for_binary(binary_sha, local_directory=local_pin_dir, root=root)
+                if previous and previous.get("auto_adapted", {}).get("capability") == "dual_layer":
+                    attempts.append({"tier": tier, "method": method,
+                                     "error": "cannot replace verified dual layer with model-only evidence"})
+                    return None
+            if (file_sha256(binary) != binary_sha
+                    or svc.load_pin(temp_pin_path)["_sha256"] != loaded["_sha256"]
+                    or not svc.verified_dll_matches(pending, dll)
+                    or not svc.auto_adapted_pin_valid(pending, root=root, evidence_dir=evidence_dir)):
+                attempts.append({"tier": tier, "method": method,
+                                 "error": "verification inputs changed or evidence incomplete"})
+                return None
             _atomic_write_json(pin_path, stamped)
             final_pin = svc.load_pin(pin_path)
-            log(f"[Claude adapt] 自动适配完成并生效：{version} -> {primary_rva_hex} ({tier}/{method})")
+            scope = "双层检查" if capability == "dual_layer" else "仅模型路径，有限防护"
+            log(f"[Claude adapt] {version} 通过 {len(results)} 项隔离自验（{scope}）")
             return AdaptResult(
                 success=True,
                 binary_sha256=binary_sha,
@@ -1439,6 +1601,9 @@ def adapt_claude_binary(
         )
         if verified is not None:
             return verified
+        # An observed dual-layer failure cannot be cleared with a smaller suite.
+        return AdaptResult(success=False, binary_sha256=binary_sha, version=version,
+                           error="双层候选未通过自验，保留原验收记录", attempts=tuple(attempts))
 
     # Fallback path: legacy 4-tier NewSocketHandler::write relocation
     extra_caches = list(extra_cache_dirs)

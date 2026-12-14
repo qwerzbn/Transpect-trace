@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 import zlib
+from dataclasses import dataclass
+from functools import cached_property
 from typing import Literal
 
 from pydantic import Field
@@ -17,6 +21,10 @@ from .protocol import CoverageGap, decode_body
 
 VERSION = "request-semantics/1"
 GROUPS = ("prompt", "context", "tool_calls", "tool_results", "attachments", "tool_definitions", "unknown")
+_MAX_JSON_NODES = 100_000
+_MAX_JSON_DEPTH = 64
+MAX_SEMANTIC_FIELDS = 4096
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 def digest(raw: bytes) -> str:
@@ -83,52 +91,166 @@ class RequestSemantics(Record):
         return result
 
 
-def _json(raw):
+def _json(raw: str):
+    """Validate a decoded JSON document, including JSON embedded as text."""
     def reject(_):
         raise ValueError("non-finite JSON number")
+
     def unique(pairs):
         value = {}
         for key, item in pairs:
             if key in value:
                 raise ValueError("duplicate JSON key")
+            if not key.isascii() and _SURROGATE.search(key):
+                raise ValueError("invalid Unicode in JSON key")
             value[key] = item
         return value
-    value = json.loads(raw, parse_constant=reject, object_pairs_hook=unique)
+
+    try:
+        value = json.loads(raw, parse_constant=reject, object_pairs_hook=unique)
+    except RecursionError as exc:
+        raise CoverageGap("semantic_structure_limit") from exc
     # Bounds apply before walking semantic fields or serializing subtrees.
     todo = [(value, 0)]
     count = 0
     while todo:
         item, depth = todo.pop()
         count += 1
-        if count > 100_000 or depth > 64:
+        if depth > _MAX_JSON_DEPTH:
             raise CoverageGap("semantic_structure_limit")
-        if isinstance(item, dict):
-            todo.extend((v, depth + 1) for v in item.values())
-        elif isinstance(item, list):
-            todo.extend((v, depth + 1) for v in item)
+        if isinstance(item, (dict, list)):
+            # Reserve nodes before expanding a potentially very wide array.
+            if count + len(todo) + len(item) > _MAX_JSON_NODES:
+                raise CoverageGap("semantic_structure_limit")
+            children = item.values() if isinstance(item, dict) else item
+            todo.extend((child, depth + 1) for child in children)
+        elif isinstance(item, float) and not math.isfinite(item):
+            # parse_constant only catches literal Infinity/NaN, not 1e9999.
+            raise ValueError("non-finite JSON number")
+        elif isinstance(item, str) and not item.isascii() and _SURROGATE.search(item):
+            raise ValueError("invalid Unicode in JSON string")
     return value
+
+
+def parse_json_bytes(raw: bytes):
+    """Read a bounded UTF-8 JSON payload without encoding auto-detection."""
+    if len(raw) > BODY_LIMIT:
+        raise CoverageGap("body_limit")
+    return _json(raw.decode("utf-8"))
+
+
+def parse_request_json(raw: bytes) -> dict:
+    value = parse_json_bytes(raw)
+    if not isinstance(value, dict):
+        raise ValueError("request object required")
+    return value
+
+
+def _standard_arguments(call: dict, decoded: dict[str, dict | list]) -> dict | list:
+    """A standard function call carries JSON. Custom tool inputs can be text."""
+    function = call.get("function")
+    if isinstance(function, dict):
+        if "arguments" in call:
+            raise ValueError("ambiguous standard tool arguments")
+    else:
+        function = call
+    value = function.get("arguments")
+    if isinstance(value, str):
+        if value in decoded:
+            return decoded[value]
+        if len(value.encode()) > 1024 * 1024:
+            raise ValueError("arguments limit")
+        parsed = _json(value)
+        if not isinstance(parsed, (dict, list)):
+            raise ValueError("structured tool arguments required")
+        decoded[value] = parsed
+        return parsed
+    if not isinstance(value, (dict, list)):
+        raise ValueError("structured tool arguments required")
+    return value
+
+
+def decoded_tool_arguments(request: dict) -> dict[str, dict | list]:
+    """Supplement whole-body scans with strict, request-local argument views.
+
+    Visit protocol slots only. A schema, arbitrary tool result, provider
+    extension or custom tool's text is not a standard function call.
+    """
+    decoded: dict[str, dict | list] = {}
+    response = request.get("response") if request.get("type") == "response.create" else None
+    for base in (request, response):
+        if not isinstance(base, dict):
+            continue
+        for field in ("input", "messages"):
+            entries = base.get(field)
+            if not isinstance(entries, list):
+                continue
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                kind = item.get("type")
+                if kind == "function_call":
+                    _standard_arguments(item, decoded)
+                    continue
+                if kind not in (None, "message") or item.get("role") in ("tool", "function"):
+                    continue
+                calls = item.get("tool_calls")
+                if isinstance(calls, list):
+                    for call in calls:
+                        if isinstance(call, dict) and call.get("type") in (None, "function", "function_call"):
+                            _standard_arguments(call, decoded)
+                legacy = item.get("function_call")
+                if isinstance(legacy, dict) and legacy.get("type") in (None, "function", "function_call"):
+                    _standard_arguments(legacy, decoded)
+    return decoded
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class _RequestJSON:
+    """One read-only view for a single inspection. Never store it in session state.
+
+    Only bytes enter the constructor. A replacement always gets a fresh view,
+    and neither a caller-supplied dictionary nor a digest can skip validation.
+    """
+    raw: bytes
+
+    @cached_property
+    def body(self) -> dict:
+        return parse_request_json(self.raw)
+
+    @cached_property
+    def sha256(self) -> str:
+        return digest(self.raw)
 
 
 def extract_request(raw: bytes, *, observation_id: str, capture_source: str,
                     completeness="unknown", content_encoding="identity",
                     capture_point="unknown", protocol="unknown") -> RequestSemantics:
+    return _extract_request(_RequestJSON(raw), observation_id=observation_id,
+                            capture_source=capture_source, completeness=completeness,
+                            content_encoding=content_encoding, capture_point=capture_point,
+                            protocol=protocol)
+
+
+def _extract_request(document: _RequestJSON, *, observation_id: str, capture_source: str,
+                     completeness="unknown", content_encoding="identity",
+                     capture_point="unknown", protocol="unknown") -> RequestSemantics:
     result = RequestSemantics(observation_id=observation_id, capture_source=capture_source,
         capture_point=capture_point, protocol=protocol, completeness=completeness,
-        raw_body_sha256=digest(raw),
+        raw_body_sha256=document.sha256,
         limitations=["user_role_is_not_proof_of_human_input",
                      "context_only_includes_content_present_in_this_request",
                      "request_tool_records_do_not_prove_actual_execution"])
     if completeness != "complete":
         result.limitations.append("request_boundary_not_complete")
     try:
-        if len(raw) > BODY_LIMIT:
+        if len(document.raw) > BODY_LIMIT:
             raise CoverageGap("body_limit")
-        decoded = decode_body(raw, content_encoding)
+        decoded = decode_body(document.raw, content_encoding)
         result.encoding_state = "identity" if content_encoding.strip().lower() in {"", "identity"} else "decoded"
-        result.decoded_body_sha256 = digest(decoded)
-        value = _json(decoded.decode("utf-8"))
-        if not isinstance(value, dict):
-            raise ValueError("request object required")
+        payload = document if decoded is document.raw else _RequestJSON(decoded)
+        result.decoded_body_sha256 = payload.sha256
+        value = payload.body
         if "input" in value and "messages" in value:
             result.limitations.append("ambiguous_request_structure")
             return result
@@ -137,6 +259,9 @@ def extract_request(raw: bytes, *, observation_id: str, capture_source: str,
             base = value.get("response", value)
             if not isinstance(base, dict) or not any(k in base for k in ("input", "instructions")):
                 result.limitations.append("unknown_request_structure")
+                return result
+            if "messages" in base or (base is not value and ("input" in value or "messages" in value)):
+                result.limitations.append("ambiguous_request_structure")
                 return result
             prefix = "/response" if base is not value else ""
             result.format = "wss_response_create"
@@ -153,7 +278,7 @@ def extract_request(raw: bytes, *, observation_id: str, capture_source: str,
         def add(group, path, data, role="unknown", representation=None, call_id=None, name=None, inspected=True):
             nonlocal count
             count += 1
-            if count > 4096:
+            if count > MAX_SEMANTIC_FIELDS:
                 raise CoverageGap("semantic_field_limit")
             role = role if isinstance(role, str) and role in {"system", "developer", "user", "assistant", "tool", "function"} else "unknown"
             call_id = call_id if isinstance(call_id, str) and call_id else None
@@ -193,29 +318,21 @@ def extract_request(raw: bytes, *, observation_id: str, capture_source: str,
             else:
                 unknown(path, data)
 
+        decoded_args: dict[str, dict | list] = {}
+
         def call(item, path):
             function = item.get("function") if isinstance(item.get("function"), dict) else item
             if item.get("type") not in (None, "function", "function_call"):
                 unknown(path, item)
                 return
             arguments = function.get("arguments")
-            representation = "json"
-            inspected = True
-            if isinstance(arguments, str):
-                representation = "json_string"
-                try:
-                    if len(arguments.encode()) > 1024 * 1024:
-                        raise ValueError("arguments limit")
-                    arguments = _json(arguments)
-                except (ValueError, RecursionError):
-                    # Keep original in memory, but do not pretend opaque syntax was understood.
-                    arguments = function["arguments"]
-                    representation, inspected = "opaque", False
-                    result.limitations.append("tool_arguments_not_parsed")
-                if inspected and not isinstance(arguments, (dict, list)):
-                    inspected = False
-                    result.limitations.append("tool_arguments_not_parsed")
-            elif not isinstance(arguments, (dict, list)):
+            representation = "json_string" if isinstance(arguments, str) else "json"
+            try:
+                arguments = _standard_arguments(item, decoded_args)
+                inspected = True
+            except ValueError:
+                # Keep the original in memory for passive observations only.
+                representation = "opaque"
                 inspected = False
                 result.limitations.append("tool_arguments_not_parsed")
             add("tool_calls", path, arguments, "assistant", representation=representation,

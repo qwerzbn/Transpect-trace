@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from transpect_trace.protect.archive import EncryptedRequestArchive
+from transpect_trace.protect.archive import ArchiveIntegrityError, EncryptedRequestArchive
 
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows DPAPI archive")
@@ -35,8 +35,11 @@ def test_archive_tamper_and_expiration(tmp_path):
         archive.read(receipt.record_id)
     old = datetime.now(timezone.utc) - timedelta(days=8)
     os.utime(path, (old.timestamp(), old.timestamp()))
-    assert archive.prune() == 1
-    assert not path.exists()
+    for preview in (True, False):
+        with pytest.raises(ArchiveIntegrityError) as blocked:
+            archive.prune(dry_run=preview)
+        assert blocked.value.invalid_records == 1
+        assert path.read_bytes() == frame
 
 
 def test_archive_rejects_invalid_or_empty_snapshot(tmp_path):
@@ -56,6 +59,8 @@ def test_expired_encrypted_record_cannot_authorize_a_reference(tmp_path):
     # The encrypted record's authenticated timestamp governs retention even
     # when filesystem mtime was refreshed after creation.
     assert archive.prune() == 1
+    assert (archive.directory / f"{receipt.record_id}.enc").exists()
+    assert archive.prune(dry_run=False) == 1
     assert not (archive.directory / f"{receipt.record_id}.enc").exists()
 
 
@@ -70,7 +75,7 @@ def test_prune_dry_run_and_authenticated_timestamp_govern_retention(tmp_path):
     assert archive.prune(dry_run=True) == 1
     assert (archive.directory / f"{expired.record_id}.enc").exists()
     assert recent_path.exists()
-    assert archive.prune() == 1
+    assert archive.prune(dry_run=False) == 1
     assert not (archive.directory / f"{expired.record_id}.enc").exists()
     assert recent_path.exists()
     assert archive.read(recent.record_id)[1] == b"recent synthetic request"

@@ -5,6 +5,7 @@ Only the gate account can unwrap the archive key with user-scoped DPAPI.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -14,7 +15,9 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import stat
 import uuid
 
 from cryptography.exceptions import InvalidTag
@@ -23,8 +26,119 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 RETENTION_DAYS = 7
+MAX_RETENTION_RECORDS = 100_000
+RESIDENT_SERVICES = {"claude": "claude-guard", "codex": "desktop-guard"}
+ARCHIVE_KEY_FILE = "archive-key.dpapi"
 _MAGIC = b"TTRACE-DLP-2\x00"
-_KEY_FILE = "archive-key.dpapi"
+_RECORD = re.compile(r"[0-9a-f]{32}\.enc")
+_PENDING = re.compile(r"\.[0-9a-f]{32}\.tmp")
+_RUN = re.compile(r"[0-9]{8}-[0-9]{6}")
+_Identity = tuple[int, int, int, int, int]
+
+
+def archive_entry(path: Path, *, directory: bool = False) -> os.stat_result:
+    info = path.lstat()
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("reparse point in archive path")
+    if directory:
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("archive path is not a directory")
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("archive file must be regular with a single link")
+    return info
+
+
+def _identity(info: os.stat_result) -> _Identity:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _key_identity(directory: Path) -> _Identity:
+    info = archive_entry(directory / ARCHIVE_KEY_FILE)
+    if not 0 < info.st_size <= 64 * 1024:
+        raise ValueError("invalid archive key file")
+    return _identity(info)
+
+
+def _supervisor_fields(pairs: list[tuple[str, object]]) -> dict:
+    """An ambiguous run or stop marker cannot prove a generation inactive."""
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate supervisor state field")
+        fields[key] = value
+    return fields
+
+
+def _resident_active(directory: Path, now: datetime) -> bool:
+    """Missing state or a generation newer than the last known run is unsafe."""
+    runs = directory.parent.parent
+    service = runs.parent.name.casefold()
+    if (directory.name.casefold() != "archive" or runs.name.casefold() != "runs"
+            or service not in RESIDENT_SERVICES.values()):
+        return False
+    current = directory.parent
+    if not _RUN.fullmatch(current.name):
+        raise ValueError("unexpected resident archive location")
+    datetime.strptime(current.name, "%Y%m%d-%H%M%S")
+    state_file = runs.parent / "state.json"
+    try:
+        info = archive_entry(state_file)
+    except FileNotFoundError:
+        return True
+    if info.st_size > 4 * 1024 * 1024:
+        raise ValueError("oversized supervisor state")
+    state = json.loads(state_file.read_text(encoding="utf-8-sig"),
+                       object_pairs_hook=_supervisor_fields)
+    if (not isinstance(state, dict)
+            or state.get("schema") != f"transpect.{service}.state/1.0"
+            or not isinstance(state.get("run_dir"), str)
+            or _identity(archive_entry(state_file)) != _identity(info)):
+        raise ValueError("invalid or changing supervisor state")
+    run = Path(state["run_dir"])
+    if run.parent != runs or not _RUN.fullmatch(run.name):
+        raise ValueError("unexpected supervisor run directory")
+    # The supervisor records local wall time without a UTC offset.
+    local_now = now.astimezone().replace(tzinfo=None)
+    started = datetime.strptime(run.name, "%Y%m%d-%H%M%S")
+    if started > local_now:
+        raise ValueError("invalid supervisor start time")
+    if "stopped_at" in state:
+        if not isinstance(state["stopped_at"], str):
+            raise ValueError("invalid supervisor stop time")
+        stopped = datetime.fromisoformat(state["stopped_at"])
+        if stopped.tzinfo is not None or not started <= stopped <= local_now:
+            raise ValueError("invalid supervisor stop time")
+    return current.name > run.name or (current == run and "stopped_at" not in state)
+
+
+class ArchiveIntegrityError(ValueError):
+    """Aggregate alert only. Unverifiable records remain in place."""
+
+    def __init__(self, invalid_records: int, future_records: int):
+        self.invalid_records = invalid_records
+        self.future_records = future_records
+        super().__init__("archive retention blocked by invalid or future records")
+
+
+@dataclass(frozen=True)
+class RetentionPlan:
+    directory: Path
+    folder_id: _Identity
+    key_id: _Identity
+    now: datetime
+    retention: timedelta
+    active: bool
+    record_count: int
+    total_bytes: int
+    oldest_age_seconds: int | None
+    expired: tuple[tuple[str, _Identity], ...]
+    invalid_records: int
+    future_records: int
+
+    def require_valid(self) -> None:
+        if self.invalid_records or self.future_records:
+            raise ArchiveIntegrityError(self.invalid_records, self.future_records)
 
 
 class _DataBlob(ctypes.Structure):
@@ -80,17 +194,25 @@ class EncryptedRequestArchive:
     lower-privilege Codex account. No raw request or file bytes enter metadata.
     """
 
-    def __init__(self, directory: Path, *, retention_days: int = RETENTION_DAYS):
-        if not 1 <= retention_days <= 365:
+    def __init__(self, directory: Path, *, retention_days: int = RETENTION_DAYS,
+                 create: bool = True):
+        if type(retention_days) is not int or not 1 <= retention_days <= 365:
             raise ValueError("invalid retention")
+        if type(create) is not bool:
+            raise ValueError("create must be boolean")
         self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
         self.retention = timedelta(days=retention_days)
-        self.key = self._load_key()
+        if create:
+            self.directory.mkdir(parents=True, exist_ok=True)
+        archive_entry(self.directory, directory=True)
+        self.key = self._load_key(create=create)
 
-    def _load_key(self) -> bytes:
-        path = self.directory / _KEY_FILE
-        if path.exists():
+    def _load_key(self, *, create: bool) -> bytes:
+        path = self.directory / ARCHIVE_KEY_FILE
+        if not create or path.exists():
+            # A maintenance pass may only open an existing key. In particular
+            # it must not replace one that disappears during preflight.
+            _key_identity(self.directory)
             key = _dpapi(path.read_bytes(), decrypt=True)
         else:
             candidate = secrets.token_bytes(32)
@@ -102,7 +224,7 @@ class EncryptedRequestArchive:
                     os.fsync(stream.fileno())
                 key = candidate
             except FileExistsError:
-                key = _dpapi(path.read_bytes(), decrypt=True)
+                return self._load_key(create=False)
         if len(key) != 32:
             raise ValueError("invalid archive key")
         return key
@@ -151,7 +273,7 @@ class EncryptedRequestArchive:
         if len(record_id) != 32 or any(c not in "0123456789abcdef" for c in record_id):
             raise ValueError("invalid record id")
         path = self.directory / f"{record_id}.enc"
-        if path.stat().st_size > MAX_SNAPSHOT_BYTES + 8192:
+        if archive_entry(path).st_size > MAX_SNAPSHOT_BYTES + 8192:
             raise ValueError("oversized archive record")
         frame = path.read_bytes()
         if not frame.startswith(_MAGIC) or len(frame) > MAX_SNAPSHOT_BYTES + 8192:
@@ -179,46 +301,131 @@ class EncryptedRequestArchive:
     def read(self, record_id: str) -> tuple[ArchiveReceipt, bytes]:
         receipt, payload = self._decode(record_id)
         saved_at = datetime.fromisoformat(receipt.saved_at)
-        if saved_at.tzinfo is None or saved_at <= datetime.now(timezone.utc) - self.retention:
+        now = datetime.now(timezone.utc)
+        if saved_at.tzinfo is None or saved_at > now:
+            raise ValueError("invalid archive record time")
+        if saved_at <= now - self.retention:
             raise ValueError("archive record expired")
         return receipt, payload
 
-    def prune(self, *, now: datetime | None = None, dry_run: bool = False) -> int:
+    def authenticated_time(self, record_id: str) -> datetime:
+        """Authenticate the encrypted timestamp without returning record content.
+
+        Maintenance needs to check expired frames too. Unlike read(), this
+        method never returns an expired payload to its caller.
+        """
+        receipt, _ = self._decode(record_id)
+        saved_at = datetime.fromisoformat(receipt.saved_at)
+        if saved_at.tzinfo is None:
+            raise ValueError("archive record time missing timezone")
+        return saved_at.astimezone(timezone.utc)
+
+    def plan_retention(self, *, now: datetime | None = None,
+                       max_records: int = MAX_RETENTION_RECORDS) -> RetentionPlan:
+        """Inspect one directory without moving, deleting or repairing evidence."""
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:
             raise ValueError("prune time must be timezone-aware")
+        now = now.astimezone(timezone.utc)
+        directory = self.directory.absolute()
+        folder_id = _identity(archive_entry(directory, directory=True))
+        key_id = _key_identity(directory)
+        if not hmac.compare_digest(self.key, self._load_key(create=False)):
+            raise ValueError("archive key changed before preflight")
+        active = _resident_active(directory, now)
+        records = []
+        total = 0
+        for path in directory.iterdir():
+            if path.name == ARCHIVE_KEY_FILE:
+                continue
+            info = archive_entry(path)
+            if _PENDING.fullmatch(path.name):
+                active = True
+                continue
+            if not _RECORD.fullmatch(path.name):
+                raise ValueError("unexpected archive record filename")
+            if len(records) >= max_records:
+                raise ValueError("archive record limit exceeded")
+            records.append((path.stem, _identity(info)))
+            total += info.st_size
+
+        oldest = None
+        invalid = future = 0
+        expired = []
+        if not active:
+            for record_id, expected in records:
+                try:
+                    saved_at = self.authenticated_time(record_id)
+                except (InvalidTag, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                    invalid += 1
+                    continue
+                if _identity(archive_entry(directory / f"{record_id}.enc")) != expected:
+                    raise ValueError("archive record changed during preflight")
+                if saved_at > now:
+                    future += 1
+                    continue
+                oldest = max(oldest or 0, int((now - saved_at).total_seconds()))
+                if saved_at <= now - self.retention:
+                    expired.append((record_id, expected))
+        if (_identity(archive_entry(directory, directory=True)) != folder_id
+                or _key_identity(directory) != key_id):
+            raise ValueError("archive changed during preflight")
+        return RetentionPlan(directory, folder_id, key_id, now, self.retention, active,
+                             len(records), total, oldest, tuple(expired), invalid, future)
+
+    def apply_retention(self, plan: RetentionPlan, *,
+                        check_scope: Callable[[], None] | None = None,
+                        on_removed: Callable[[int], None] | None = None) -> int:
+        """Reauthenticate each candidate and stop at the first change or error."""
+        plan.require_valid()
+        if plan.active or not plan.expired:
+            return 0
+        directory = self.directory.absolute()
+        if directory != plan.directory or self.retention != plan.retention:
+            raise ValueError("archive retention plan does not match target")
+        folder_id = plan.folder_id
+
+        def check_directory() -> None:
+            if check_scope is not None:
+                check_scope()
+            if (_identity(archive_entry(directory, directory=True)) != folder_id
+                    or _key_identity(directory) != plan.key_id
+                    or _resident_active(directory, plan.now)):
+                raise ValueError("archive changed or became active")
+
+        check_directory()
+        if any(_PENDING.fullmatch(path.name) for path in directory.iterdir()):
+            raise ValueError("archive write in progress")
+        for record_id, expected in plan.expired:
+            if not _RECORD.fullmatch(f"{record_id}.enc"):
+                raise ValueError("unexpected archive record filename")
+            path = directory / f"{record_id}.enc"
+            if (_identity(archive_entry(path)) != expected
+                    or self.authenticated_time(record_id) > plan.now - self.retention):
+                raise ValueError("archive record changed after preflight")
+            check_directory()
+            if _identity(archive_entry(path)) != expected:
+                raise ValueError("archive record changed during deletion")
+            path.unlink()
+            try:
+                # Capture our own directory change immediately. Changes during
+                # reporting (including a new pending write) must invalidate the
+                # next deletion, not become part of its expected identity.
+                updated = _identity(archive_entry(directory, directory=True))
+                if updated[:2] != folder_id[:2]:
+                    raise ValueError("archive directory replaced during deletion")
+                folder_id = updated
+            finally:
+                if on_removed is not None:
+                    on_removed(expected[2])
+        return len(plan.expired)
+
+    def prune(self, *, now: datetime | None = None, dry_run: bool = True) -> int:
+        """Preview by default. Only explicit execution removes authenticated records."""
         if type(dry_run) is not bool:
             raise ValueError("dry_run must be boolean")
-        removed = 0
-        for path in self.directory.glob("*.enc"):
-            if path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path)):
-                raise ValueError("archive record is a reparse point")
-            if len(path.stem) != 32 or any(char not in "0123456789abcdef" for char in path.stem):
-                raise ValueError("unexpected archive record filename")
-            try:
-                receipt, _ = self._decode(path.stem)
-                saved_at = datetime.fromisoformat(receipt.saved_at)
-                if saved_at.tzinfo is None:
-                    raise ValueError("archive record time missing timezone")
-                expired = saved_at <= now - self.retention
-            except FileNotFoundError:
-                # Another pruner removed this record after glob() saw it.
-                continue
-            except (InvalidTag, ValueError, UnicodeDecodeError, TypeError, KeyError):
-                # A corrupt record cannot be read. Only an old filesystem mtime
-                # permits purging it; recent corruption stops the sweep.
-                try:
-                    expired = (datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
-                               <= now - self.retention)
-                except FileNotFoundError:
-                    continue
-                if not expired:
-                    raise
-            if expired:
-                if not dry_run:
-                    try:
-                        path.unlink()
-                    except FileNotFoundError:
-                        continue
-                removed += 1
-        return removed
+        plan = self.plan_retention(now=now)
+        plan.require_valid()
+        if dry_run:
+            return len(plan.expired)
+        return self.apply_retention(plan)

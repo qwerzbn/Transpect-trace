@@ -18,7 +18,7 @@ import json
 import mimetypes
 import re
 
-from transpect_trace.observe.semantics import encoded, extract_request
+from transpect_trace.observe.semantics import _RequestJSON, _extract_request, encoded
 from .codex_hook_gate import leaves
 from .collection import (ATTACHMENT_UNDECODABLE, IMAGE_GAP, CollectedItem, DataURL,
                          data_urls, normalize_match_text, parse_data_url,
@@ -112,18 +112,13 @@ def _mask_ids(value: dict) -> dict:
 
 def metadata_view(body: dict) -> dict:
     """The DLP view of the non-content fields: protocol ids and timestamps masked."""
-    view = _mask_ids(_protocol_metadata_view(body))
+    view = _mask_ids(_protocol_metadata_view(body, decode_turn=True))
     meta = view.get("client_metadata")
     if isinstance(meta, dict):
         meta = _mask_ids(meta)
         turn = meta.get(_TURN_METADATA)
-        if isinstance(turn, str):
-            try:
-                parsed = json.loads(turn)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict):
-                meta[_TURN_METADATA] = _mask_ids(parsed)
+        if isinstance(turn, dict) and isinstance(body["client_metadata"].get(_TURN_METADATA), str):
+            meta[_TURN_METADATA] = _mask_ids(turn)
         view["client_metadata"] = meta
     return view
 
@@ -275,7 +270,12 @@ def _residual_items(base: dict, prefix: str) -> list[CollectedItem]:
             if isinstance(part, dict) and part.get("type") in _TEXT_PARTS:
                 extra = {key: value for key, value in part.items() if key not in ("type", "text")}
                 if extra:
-                    rest[f"content/{number}"] = extra
+                    key = f"content/{number}"
+                    if key in rest:
+                        # A real extension field must not disappear when
+                        # projecting the extras of a text part into this view.
+                        raise ValueError("ambiguous residual content field")
+                    rest[key] = extra
         if rest:
             meta = {key: value for key, value in rest.items() if key in _ITEM_METADATA_KEYS or (
                 key.startswith("content/") and isinstance(value, dict)
@@ -298,23 +298,26 @@ def parse_wire_request(raw: bytes, *, protocol: str) -> WireRequest:
 
     Raises ValueError when the body cannot be parsed; a JSON body of another
     shape returns format `unknown` with no items."""
-    if protocol == "http":
-        try:
-            possible = json.loads(raw)
-        except (UnicodeError, ValueError):
-            possible = None
-        if (isinstance(possible, dict) and "messages" in possible
-                and "input" not in possible):
-            from .claude_wire import parse_claude_messages
-            return parse_claude_messages(possible, raw)
-    sha = hashlib.sha256(raw).hexdigest()
-    semantics = extract_request(raw, observation_id=sha, capture_source="native",
-                                completeness="complete", protocol=protocol)
+    try:
+        return _parse_wire_request(_RequestJSON(raw), protocol=protocol)
+    except TypeError as exc:
+        raise ValueError("malformed wire request field") from exc
+
+
+def _parse_wire_request(document: _RequestJSON, *, protocol: str) -> WireRequest:
+    # No format can branch around the same byte, UTF-8 and structure checks.
+    body = document.body
+    if (protocol == "http" and "messages" in body and "input" not in body
+            and body.get("type") != "response.create"):
+        from .claude_wire import _parse_claude_messages
+        return _parse_claude_messages(document)
+    sha = document.sha256
+    semantics = _extract_request(document, observation_id=sha, capture_source="native",
+                                 completeness="complete", protocol=protocol)
     if semantics.status == "failed":
         raise ValueError("wire request could not be parsed")
-    body = json.loads(raw)
     limitations = list(semantics.limitations)
-    if semantics.format not in ("responses", "wss_response_create") or not isinstance(body, dict):
+    if semantics.format not in ("responses", "wss_response_create"):
         return WireRequest("unknown", [], {}, False, limitations, sha)
     base = body.get("response", body) if semantics.format == "wss_response_create" else body
     base = base if isinstance(base, dict) else body
@@ -332,6 +335,11 @@ def parse_wire_request(raw: bytes, *, protocol: str) -> WireRequest:
                     else "system_developer_prompt")
         items.append(_text_item(category, part.location, part.value, part.role))
     for part in semantics.tool_calls:
+        # Observation preserves opaque standard arguments for diagnostics.
+        # Their raw text cannot substitute for the required JSON leaf checks.
+        # Custom tools have a separate text input path in _desktop_items().
+        if not part.inspected:
+            raise ValueError("uninspectable standard tool arguments")
         value = part.value
         text = f"tool_name={part.tool_name}\n" + "\n".join(leaves(value))
         items.append(CollectedItem("tool_call_args", part.location,

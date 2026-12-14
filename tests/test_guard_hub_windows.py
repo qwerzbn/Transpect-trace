@@ -53,7 +53,8 @@ def test_batch_launch_bootstraps_locked_project_and_forwards_arguments(tmp_path)
     assert invoke("stop").returncode == 7
 
 
-def test_real_monitor_and_supervisor_process_recovery_is_isolated(monkeypatch):
+def test_real_monitor_and_supervisor_process_recovery_is_isolated(monkeypatch, tmp_path):
+    monkeypatch.setattr(hub, "STATE_DIR", tmp_path / "guard-hub")
     suffix = uuid.uuid4().hex
     names = {name: f"Local\\ttrace-hub-test-{suffix}-{name}" for name in ("codex", "claude", "monitor")}
     monkeypatch.setattr(hub, "SERVICE_MUTEXES", {name: names[name] for name in ("codex", "claude")})

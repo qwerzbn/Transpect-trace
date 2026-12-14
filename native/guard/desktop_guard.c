@@ -55,6 +55,16 @@
 #ifndef HTTP_DENIED_TAG
 #define HTTP_DENIED_TAG 3ULL
 #endif
+#ifndef HTTP_BODY_PTR_OFFSET
+#define HTTP_BODY_PTR_OFFSET 8
+#endif
+#ifndef HTTP_BODY_LEN_OFFSET
+#define HTTP_BODY_LEN_OFFSET 16
+#endif
+#if HTTP_BODY_PTR_OFFSET < 8 || HTTP_BODY_LEN_OFFSET > 256 || \
+    (HTTP_BODY_PTR_OFFSET % 8) || HTTP_BODY_LEN_OFFSET != HTTP_BODY_PTR_OFFSET + 8
+#error "A validated, aligned HTTP body pointer/length layout is required"
+#endif
 #ifndef API_ERROR_BUILD_TAG
 #define API_ERROR_BUILD_TAG 10ULL
 #endif
@@ -442,8 +452,12 @@ static void *http_gate_inner(void *result, void *request, void *headers, void *b
     if (lease == LEASE_STOPPED) return original_http(result, request, headers, body);
     uintptr_t *b = body;
     int action = 1; /* LEASE_LOST: no controller to ask, deny. */
-    if (lease == LEASE_ACTIVE && readable(body, 65))
-        action = policy("model.request", "http", (void *)b[1], b[2]);
+    size_t body_extent = HTTP_BODY_LEN_OFFSET + sizeof(uintptr_t);
+    if (body_extent < 65) body_extent = 65;
+    if (lease == LEASE_ACTIVE && readable(body, body_extent))
+        action = policy("model.request", "http",
+                        (void *)b[HTTP_BODY_PTR_OFFSET / sizeof(uintptr_t)],
+                        b[HTTP_BODY_LEN_OFFSET / sizeof(uintptr_t)]);
     if (!action) return original_http(result, request, headers, body);
 #if TTRACE_FAIL_STOP_DENY
     fail_stop_deny();

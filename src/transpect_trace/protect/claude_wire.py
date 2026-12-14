@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import base64
 import binascii
-import hashlib
 import json
 
+from transpect_trace.observe.semantics import MAX_SEMANTIC_FIELDS, _RequestJSON
 from .codex_hook_gate import leaves
 from .collection import CollectedItem, data_urls, normalize_match_text
 from .wire_items import WireRequest
@@ -129,7 +129,7 @@ def _attachment(items: list[CollectedItem], block: dict, location: str, role: st
         if not payload or len(payload) > _MAX_ATTACHMENT_BYTES:
             raise ValueError("Claude attachment is empty or oversized")
         if kind == "image":
-            if media_type not in _IMAGE_TYPES:
+            if not isinstance(media_type, str) or media_type not in _IMAGE_TYPES:
                 raise ValueError("unsupported Claude image media type")
             items.append(CollectedItem(category, location, payload, "", None,
                                        archive_kind="attachment", inspectable=False,
@@ -228,6 +228,14 @@ def _content(items: list[CollectedItem], content: object, location: str, role: s
 
 def parse_claude_messages(body: dict, raw: bytes) -> WireRequest:
     """Parse one Anthropic Messages JSON body; reject unknown content shapes."""
+    document = _RequestJSON(raw)
+    if document.body != body:
+        raise ValueError("Claude request and original bytes disagree")
+    return _parse_claude_messages(document)
+
+
+def _parse_claude_messages(document: _RequestJSON) -> WireRequest:
+    body = document.body
     if (not isinstance(body.get("model"), str) or not isinstance(body.get("messages"), list)
             or not body["messages"]):
         raise ValueError("not an Anthropic Messages request")
@@ -257,7 +265,8 @@ def parse_claude_messages(body: dict, raw: bytes) -> WireRequest:
         else:
             raise ValueError("Claude system prompt is malformed")
     for index, message in enumerate(body["messages"]):
-        if not isinstance(message, dict) or message.get("role") not in _ROLES:
+        if (not isinstance(message, dict) or not isinstance(message.get("role"), str)
+                or message["role"] not in _ROLES):
             raise ValueError("Claude message role is unsupported")
         role = message["role"]
         path = f"/messages/{index}"
@@ -271,6 +280,8 @@ def parse_claude_messages(body: dict, raw: bytes) -> WireRequest:
             if not isinstance(tool, dict):
                 raise ValueError("Claude tool definition is malformed")
             items.append(_json_item("tool_definitions", f"/tools/{index}", tool))
+    if len(items) > MAX_SEMANTIC_FIELDS:
+        raise ValueError("semantic_field_limit")
     rest = {key: value for key, value in body.items()
             if key not in ("system", "messages", "tools")}
     if rest:
@@ -278,4 +289,4 @@ def parse_claude_messages(body: dict, raw: bytes) -> WireRequest:
     return WireRequest("anthropic_messages", [item for item in items if item.payload],
                        {"session_id": None, "thread_id": None, "turn_id": None,
                         "model": body["model"][:256]}, False, [],
-                       hashlib.sha256(raw).hexdigest())
+                       document.sha256)

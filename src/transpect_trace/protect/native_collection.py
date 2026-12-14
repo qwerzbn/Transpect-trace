@@ -9,151 +9,45 @@ and recorded. In the ordinary mode they are also archived separately. In the
 shared-request mode one durable full-body snapshot backs every item record.
 A request is released only if every item is.
 
-Every failure blocks, as the probe engine does; observe mode records the same
-rows but always allows.
+Required inspection failures block even in gate observation mode. The
+independent optional semantic observer has no authority over these decisions.
 """
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path
 import re
-import threading
 import time
+import uuid
 from types import SimpleNamespace
 
 from transpect_trace.guard.policy import GuardDecision, GuardRequest
+from transpect_trace.observe.semantics import _RequestJSON, parse_json_bytes
 from .archive import ArchiveReceipt, EncryptedRequestArchive
 from .codex_hook_gate import MODES, CodexHookGate, GateConfig, leaves
 from .collection import (CollectedItem, CollectionWriter, build_record, data_urls,
                          normalize_match_text, supersede)
-from .content_dlp import DLPVerdict
-from .redact import redact_raw_json
-from .wire_items import (WireRequest, data_url_item, item_identity, metadata_view,
-                         parse_wire_request)
+from .content_dlp import DLPVerdict, inspect_safely
+from .decision_policy import PolicyDecision, route_decision
+from .record_evidence import correlate_records
+from .request_budget import (DEADLINE as _DEADLINE, INSPECTION_SECONDS, REQUEST_SECONDS,
+                             clamp_deadline, current_budget, request_scope)
+from .redact import RedactionProof, _redact_request
+from .session_state import CachedItem, ItemBinding, RequestHistory, SessionItemCache
+from .wire_items import WireRequest, _parse_wire_request, data_url_item, metadata_view
 
-DUPLICATE_WINDOW_SECONDS = 10.0
 # guard/pipe.py blocks a model request whose decision takes longer than this.
-DECISION_DEADLINE_SECONDS = 2.0
+DECISION_DEADLINE_SECONDS = REQUEST_SECONDS
 # Decided past this, the collector blocks itself, leaving time to write the rows.
-_DECISION_BUDGET_SECONDS = 1.75
+_DECISION_BUDGET_SECONDS = INSPECTION_SECONDS
 _RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
 _NOT_INSPECTED = DLPVerdict("ALLOW", "NOT_INSPECTED")
 _PARSE_FAILED = ("INSPECTION_ERROR", "WIRE_PARSE_FAILED", 1.0)
-_DEADLINE = "DECISION_DEADLINE_EXCEEDED"
-
-
-def _content_position(location: str) -> tuple[int, int] | None:
-    parts = location.split("/")
-    if len(parts) < 3 or parts[1] != "messages" or not parts[2].isdigit():
-        return None
-    content = int(parts[4]) if len(parts) > 4 and parts[3] == "content" and parts[4].isdigit() else -1
-    return int(parts[2]), content
-
-
-_CODEX_INPUT_POSITION = re.compile(
-    r"(?:/response)?/input/(\d+)/(?:content(?:/\d+(?:/text)?)?|output)$"
-)
-_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
-
-
-def _codex_input_position(location: str) -> tuple[int, int] | None:
-    # All text parts of one message share the same ordering position. A benign
-    # sibling part never establishes a subsequent user message.
-    match = _CODEX_INPUT_POSITION.fullmatch(location)
-    return (int(match[1]), -1) if match else None
-
-
-def _wss_message_anchors(raw: bytes) -> tuple[dict[int, bytes], set[int], int]:
-    """Stable Codex message IDs let a denied delta be found after its input index moves.
-
-    Bind the whole user message (including ID, role, all keys and part order).
-    An ID repeated anywhere in the request is ambiguous, even across roles.
-    """
-    body = json.loads(raw)
-    entries = body.get("response", body).get("input")
-    if not isinstance(entries, list):
-        return {}, set(), 0
-    ids = Counter(x["id"] for x in entries if isinstance(x, dict) and isinstance(x.get("id"), str))
-    anchors, ambiguous = {}, set()
-    for index, entry in enumerate(entries):
-        if not isinstance(entry, dict) or entry.get("type") != "message" or entry.get("role") != "user":
-            continue
-        ident = entry.get("id")
-        if not isinstance(ident, str) or not ident.startswith("msg_") or not _UUID.fullmatch(ident[4:]):
-            continue
-        if ids[ident] != 1:
-            ambiguous.add(index)
-        else:
-            encoded = json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
-            anchors[index] = hashlib.sha256(encoded).digest()
-    return anchors, ambiguous, len(entries)
-
-
-@dataclass(frozen=True)
-class CachedItem:
-    archive_record_id: str
-    content_hmac: str
-    actionable: str
-    first_request_id: str
-    first_location: str
-    deny_boundary: tuple[int, int] | None = None
-    deny_turn: str | None = None
-
-
-class SessionItemCache:
-    """Decided items per guard session, LRU-bounded. Eviction only re-archives."""
-
-    def __init__(self, max_items: int = 65_536, max_sessions: int = 64):
-        self.max_items, self.max_sessions = max_items, max_sessions
-        self._items: OrderedDict[str, OrderedDict[bytes, CachedItem]] = OrderedDict()
-        self._bodies: dict[str, dict[str, tuple[str, str, float, str | None]]] = {}
-        self._lock = threading.Lock()
-
-    def _session(self, session: str) -> OrderedDict[bytes, CachedItem]:
-        items = self._items.setdefault(session, OrderedDict())
-        self._items.move_to_end(session)
-        while len(self._items) > self.max_sessions:
-            evicted, _ = self._items.popitem(last=False)
-            self._bodies.pop(evicted, None)
-        return items
-
-    def get(self, session: str, key: bytes) -> CachedItem | None:
-        with self._lock:
-            items = self._session(session)
-            if key in items:
-                items.move_to_end(key)
-            return items.get(key)
-
-    def put(self, session: str, key: bytes, item: CachedItem) -> None:
-        with self._lock:
-            items = self._session(session)
-            items[key] = item
-            items.move_to_end(key)
-            while len(items) > self.max_items:
-                items.popitem(last=False)
-
-    def recent_body(self, session: str, sha256: str) -> tuple[str, str, str | None] | None:
-        """(action, request_id, redacted_payload) of the same body seen in this
-        session within the window. redacted_payload replays the cleaned body so
-        a client retry of a redact-allowed request never falls back to a deny."""
-        with self._lock:
-            seen = self._bodies.get(session, {}).get(sha256)
-            if seen is None or time.monotonic() - seen[2] > DUPLICATE_WINDOW_SECONDS:
-                return None
-            return seen[0], seen[1], seen[3]
-
-    def remember_body(self, session: str, sha256: str, action: str, request_id: str,
-                      redacted_payload: str | None = None) -> None:
-        with self._lock:
-            now = time.monotonic()
-            bodies = self._bodies.setdefault(session, {})
-            for key in [key for key, seen in bodies.items()
-                        if now - seen[2] > DUPLICATE_WINDOW_SECONDS]:
-                del bodies[key]
-            bodies[sha256] = (action, request_id, now, redacted_payload)
+_POLICY_CHANGED = "POLICY_CHANGED_DURING_INSPECTION"
+_SENSITIVE = "SENSITIVE_OR_AMBIGUOUS_CONTENT"
+_RECHECK_FAILED = "REDACTION_RECHECK_FAILED"
 
 
 @dataclass
@@ -164,6 +58,10 @@ class CollectionResult:
     envelope: dict
     # Cleaned body for a recovered historical denial or legacy redact mode.
     redacted_payload: str | None = None
+    # Per-stage latency breakdown (ms) and window cache counts for diagnostics.
+    timings: dict[str, float | int | str] = field(default_factory=dict)
+    # Internal request-pinned namespace, also used if the pipe supersedes a result.
+    cache_session: str | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -174,8 +72,17 @@ class _Decided:
     match_hmac: str | None
     verdict: DLPVerdict | None
     findings: tuple
-    actionable: str
+    policy: PolicyDecision
     elapsed_ms: float
+    observation: tuple[str, int, str] | None = None
+
+    @property
+    def actionable(self) -> str:
+        return self.policy.action
+
+    @property
+    def inspection_failure(self) -> str | None:
+        return self.policy.inspection_failure
 
 
 class NativeRequestCollector:
@@ -202,48 +109,93 @@ class NativeRequestCollector:
     def policy_version(self) -> str:
         return f"native-collection/1:{self.gate._policy_version}"[:127]
 
-    def _cache_key(self, item: CollectedItem, codex_thread: str | None = None) -> bytes:
-        key = item_identity(item)
-        if self.scrub_codex_denied_history:
-            return hashlib.sha256(key + b"\0" + (codex_thread or "").encode("ascii")
-                                  + b"\0" + item.location.encode("utf-8")).digest()
-        if self.scrub_denied_history:
-            # The same secret submitted at a later message location is a new
-            # blocked turn, not previously denied history.
-            return hashlib.sha256(key + b"\0" + item.location.encode("utf-8")).digest()
-        return key
-
     def collect(self, request: GuardRequest) -> CollectionResult:
+        started = time.monotonic()
         began = time.perf_counter()
         # A lone surrogate must not escape the fail-closed path below: kept as
         # bytes, it makes the body invalid UTF-8, so parsing fails and it blocks.
         raw = request.payload_utf8.encode("utf-8", "surrogatepass")
-        sha = hashlib.sha256(raw).hexdigest()
+        document = _RequestJSON(raw)
         try:
-            return self._collect(request, raw, sha, began)
+            if self.capture_only:
+                return self._collect(request, document, began)
+            with request_scope(started=started, inspection_seconds=_DECISION_BUDGET_SECONDS):
+                return self._collect(request, document, began)
         except Exception as error:  # fail closed
             return CollectionResult("BLOCK", f"COLLECTION_FAILED_{type(error).__name__}", [], {
                 "request_id": request.request_id, "guard_session_id": request.guard_session_id,
-                "request_sha256": sha, "content_bytes": len(raw),
+                "request_sha256": document.sha256, "content_bytes": len(raw),
                 "elapsed_ms": round((time.perf_counter() - began) * 1000, 3)})
 
-    def _collect(self, request: GuardRequest, raw: bytes, sha: str,
-                 began: float) -> CollectionResult:
+    def _expired(self, began: float, deadline: float | None) -> bool:
+        return not self.capture_only and (
+            time.perf_counter() - began >= _DECISION_BUDGET_SECONDS
+            or (deadline is not None and time.monotonic() >= deadline)
+        )
+
+    def _record_audit_timeout(self, records: list[dict], envelope: dict,
+                              began: float) -> tuple[list[dict], dict]:
+        """Correct any tentative allow recorded by a write that finished too late."""
+        denied = supersede(records, _DEADLINE)
+        if denied:
+            self.writer.write(denied)
+        envelope = {**envelope, "route_decision": "deny", "released_by_route": False,
+                    "elapsed_ms": round((time.perf_counter() - began) * 1000, 3),
+                    "extra": {**envelope.get("extra", {}), "deadline_exceeded": True,
+                              "retryable": True, "superseded_reason": _DEADLINE}}
+        return [*records, *denied], envelope
+
+    def _collect(self, request: GuardRequest, document: _RequestJSON, began: float) -> CollectionResult:
+        raw, sha = document.raw, document.sha256
         session = request.guard_session_id
         ids = {"guard_session_id": session, "request_id": request.request_id,
                "request_sha256": sha}
-        archive, _ = self.gate._prepare()
+        budget = None if self.capture_only else current_budget()
+        deadline = clamp_deadline(None) if budget else None
+        archive, engine = self.gate._prepare()
+        observing = getattr(getattr(engine, "semantic_runtime", None), "mode", None) == "observe"
+        try:
+            if self._expired(began, deadline):
+                raise TimeoutError
+            semantic_snapshot_id = engine.decision_snapshot()
+        except Exception as error:
+            reason = _DEADLINE if isinstance(error, TimeoutError) else "INSPECTION_FAILED"
+            envelope = self._envelope(request, raw, archive, None, ids, "BLOCK", began,
+                                      {"inspection_failure": reason, "retryable": True,
+                                       "deadline_exceeded": reason == _DEADLINE},
+                                      fail_closed=True)
+            self.writer.write([envelope])
+            return CollectionResult("BLOCK", reason, [envelope], envelope)
+        policy_cache_version = self.gate.cache_policy_version(semantic_snapshot_id)
+        # A shared cache must not transfer a replay or decision from a
+        # capture-only route, a different protocol, or a different policy.
+        scope = (request.protocol, self.capture_only, self.redact_on_block, self.scrub_denied_history,
+                 self.scrub_codex_denied_history,
+                 sorted(self.allowed_formats) if self.allowed_formats is not None else None)
+        cache_session = f"{session}:policy:{policy_cache_version}:{json.dumps(scope)}"
+        t_arch_start = time.perf_counter()
         # One flushed snapshot is sufficient to recover every parsed item by
         # location and keyed digest. It also bounds durable writes for long
         # desktop contexts with hundreds of items.
-        body_receipt = (archive.save("model_request", raw)
-                        if self.shared_request_archive else None)
+        body_receipt = None
+        if self.shared_request_archive:
+            body_receipt = (budget.archive_model(archive, raw) if budget
+                            else archive.save("model_request", raw))
+        archive_ms = (time.perf_counter() - t_arch_start) * 1000
+        if self._expired(began, deadline):
+            envelope = self._envelope(request, raw, archive, body_receipt, ids, "BLOCK", began,
+                                      {"inspection_failure": _DEADLINE, "retryable": True,
+                                       "deadline_exceeded": True}, fail_closed=True)
+            self.writer.write([envelope])
+            return CollectionResult("BLOCK", _DEADLINE, [envelope], envelope)
         if request.completeness != "complete":
             # A partial capture must not inherit a cached allow for identical
             # bytes, nor seed the cache for a later complete capture.
             receipt = body_receipt
             if receipt is None and self.archive_full_body:
+                t_a = time.perf_counter()
                 receipt = archive.save("model_request", raw)
+                archive_ms += (time.perf_counter() - t_a) * 1000
             envelope = self._envelope(
                 request, raw, archive, receipt, {**ids, "first_request_id": request.request_id},
                 "BLOCK", began,
@@ -251,204 +203,312 @@ class NativeRequestCollector:
                  "limitations": ["capture_incomplete"]},
                 fail_closed=True,
             )
+            t_w = time.perf_counter()
             self.writer.write([envelope])
-            return CollectionResult("BLOCK", "INCOMPLETE_CONTENT", [envelope], envelope)
-        body_key = f"{request.protocol}:{sha}" if self.scrub_codex_denied_history else sha
-        seen = self.cache.recent_body(session, body_key)
-        if seen is not None:
+            return CollectionResult(
+                "BLOCK", "INCOMPLETE_CONTENT", [envelope], envelope,
+                timings={"archive_ms": round(archive_ms, 3),
+                         "audit_write_ms": round((time.perf_counter() - t_w) * 1000, 3)},
+            )
+        body_key = f"{request.protocol}:{sha}"
+        seen = self.cache.recent_body(cache_session, body_key, raw=raw)
+        if (seen is not None
+                and self.gate.cache_policy_version(semantic_snapshot_id) == policy_cache_version):
             action, first, cached_redacted = seen
             receipt = body_receipt
             if receipt is None and self.capture_only and self.archive_full_body:
+                t_a = time.perf_counter()
                 receipt = archive.save("model_request", raw)
+                archive_ms += (time.perf_counter() - t_a) * 1000
             extra = {"duplicate_invocation": True}
+            if observing:
+                extra["semantic_reused_request"] = True
             duplicate_reason = "DUPLICATE_INVOCATION"
-            if cached_redacted is not None and self.scrub_codex_denied_history:
+            duplicate_late = self._expired(began, deadline)
+            if (not duplicate_late and cached_redacted is not None and not self.redact_on_block
+                    and (self.scrub_codex_denied_history or self.scrub_denied_history)):
                 # A duplicate still authorizes only the cleaned body. Preserve
                 # the forwarding proof and policy reason on this attempt.
                 extra.update(history_scrubbed=True,
                              forwarded_body_hmac=archive.keyed_digest(cached_redacted.encode("utf-8")))
                 duplicate_reason = "HISTORICAL_BLOCK_SCRUBBED"
+            if duplicate_late:
+                action, duplicate_reason, cached_redacted = "BLOCK", _DEADLINE, None
+                extra["deadline_exceeded"] = True
             envelope = self._envelope(request, raw, archive, receipt, {**ids, "first_request_id": first},
-                                      action, began, extra)
+                                      action, began, extra, late=duplicate_late)
+            t_w = time.perf_counter()
             self.writer.write([envelope])
-            return CollectionResult(action, duplicate_reason, [envelope], envelope,
-                                    cached_redacted)
+            records = [envelope]
+            if not duplicate_late and self._expired(began, deadline):
+                action, duplicate_reason, cached_redacted = "BLOCK", _DEADLINE, None
+                records, envelope = self._record_audit_timeout(records, envelope, began)
+            return CollectionResult(
+                action, duplicate_reason, records, envelope, cached_redacted,
+                timings={"archive_ms": round(archive_ms, 3),
+                         "audit_write_ms": round((time.perf_counter() - t_w) * 1000, 3)},
+                cache_session=cache_session,
+            )
 
-        wire, items, failed = self._items(raw, request.protocol)
+        t_parse = time.perf_counter()
+        wire, items, failed = self._request_items(document, request.protocol)
+        parse_ms = (time.perf_counter() - t_parse) * 1000
         if self.allowed_formats is not None and (wire is None or wire.format not in self.allowed_formats):
             wire, items, failed = (None, [CollectedItem("unknown", "/", raw, "", None,
                                                        inspectable=False)], True)
         correlation = {**ids, **(wire.correlation if wire else {}),
                        "first_request_id": request.request_id}
-        codex = (self.scrub_codex_denied_history and wire is not None
-                 and wire.format in ("responses", "wss_response_create"))
-        valid_ids = codex and all(_UUID.fullmatch(correlation.get(key) or "")
-                                  for key in ("thread_id", "turn_id"))
-        thread_id = correlation["thread_id"] if valid_ids else None
-        turn_id = correlation["turn_id"] if valid_ids else None
-        locate = _codex_input_position if codex else _content_position
-        wss = valid_ids and wire.format == "wss_response_create"
-        anchors, ambiguous, input_count = _wss_message_anchors(raw) if wss else ({}, set(), 0)
-        # Exact-position keys for deltas always use a separate namespace.
-        # Only an individually denied, ID-bound message can cross into full history.
-        delta_keys: dict[bytes, bytes] = {}
-        claude_history = (self.scrub_denied_history and wire is not None
-                          and wire.format == "anthropic_messages" and request.protocol == "http")
+        history = RequestHistory(self.cache, cache_session, wire, document, request.protocol,
+                                 claude=self.scrub_denied_history, codex=self.scrub_codex_denied_history)
         decided: dict[bytes, _Decided] = {}
-        actions, cached = [], 0
-        blocked_items: list[tuple[CollectedItem, tuple[str, ...]]] = []
-        historical_blocked: list[tuple[CollectedItem, tuple[str, ...]]] = []
-        historical_boundaries: list[tuple[int, int]] = []
-        fresh_nonallow = False
-        safe_user_positions: list[tuple[int, int]] = []
-        for item in items:
-            key = self._cache_key(item, thread_id)
-            position = locate(item.location)
-            ambiguous_message = bool(position and position[0] in ambiguous)
-            anchor = anchors.get(position[0]) if position and item.category == "user_prompt" else None
-            delta_key = None
-            if anchor is not None:
-                key = hashlib.sha256(key + anchor).digest()
-                suffix = item.location[_CODEX_INPUT_POSITION.fullmatch(item.location).end(1):]
-                delta_key = hashlib.sha256(b"wss-denied-delta\0" + thread_id.encode("ascii")
-                                           + anchor + suffix.encode("ascii") + item_identity(item)).digest()
-            if codex and wire.incremental:
-                key = hashlib.sha256(b"incremental\0" + key).digest()
-                if delta_key is not None and input_count == 1:
-                    delta_keys[key] = delta_key
+        inspected: list[tuple[ItemBinding, _Decided | CachedItem, bool]] = []
+        # A detector invocation is independent of its position. Audit, tool
+        # policy, record correlation and history proofs remain per occurrence.
+        memo: dict[tuple, DLPVerdict] = {}
+        failure = "WIRE_PARSE_FAILED" if failed else None
+        cached = reused = 0
+        cache_lookup_ms = 0.0
+        inspect_ms = 0.0
+        window_cache_hits = 0
+        window_cache_misses = 0
+        semantic_ms = 0.0
+        observation = ({"observation_id": uuid.uuid4().hex, "queued": 0, "dropped": 0,
+                        "reused": 0, "not_submitted": 0} if observing else None)
+        for index, item in enumerate(items):
+            if self._expired(began, deadline):
+                failure = _DEADLINE
+                break
+            t_lk = time.perf_counter()
+            binding = history.bind(item)
+            key = binding.key
             same_body = decided.get(key)
-            hit = same_body or self.cache.get(session, key)
-            if hit is None and delta_key is not None and not wire.incremental:
-                candidate = self.cache.get(session, delta_key)
-                if candidate is not None and candidate.actionable in ("BLOCK", "REVIEW"):
-                    hit = replace(candidate, first_location=item.location, deny_boundary=position)
-            if (hit is None and claude_history
-                    and item.category in ("user_prompt", "tool_output")
-                    and item.payload.rstrip(b" \t\r\n") != item.payload):
-                canonical = replace(item, payload=item.payload.rstrip(b" \t\r\n"))
-                candidate = self.cache.get(session, self._cache_key(canonical))
-                if (candidate is not None and candidate.actionable == "BLOCK"
-                        and candidate.first_location == item.location):
-                    hit = candidate
-            if hit is not None:
-                actions.append(hit.actionable)
-                if hit.actionable != "ALLOW":
-                    rules = (tuple(rule for _, rule, _ in hit.findings)
-                             if isinstance(hit, _Decided) else ("SENSITIVE",))
-                    blocked_items.append((item, rules))
-                    if same_body is not None or ambiguous_message:
-                        fresh_nonallow = True
-                    elif (hit.actionable in ("BLOCK", "REVIEW")
-                          and hit.first_location == item.location
-                          and (not codex or (turn_id and hit.deny_turn and hit.deny_turn != turn_id
-                                            and item.category in ("user_prompt", "tool_output")))
-                          and hit.deny_boundary is not None):
-                        historical_blocked.append((item, rules))
-                        historical_boundaries.append(hit.deny_boundary)
-                    else:
-                        fresh_nonallow = True
-                elif item.category == "user_prompt":
-                    position = locate(item.location)
-                    if position is not None:
-                        safe_user_positions.append(position)
+            hit = same_body or self.cache.get(cache_session, key)
+            cache_lookup_ms += (time.perf_counter() - t_lk) * 1000
+            if hit is None:
+                item_timings: dict[str, float | int | str] = {}
+                if observation:
+                    item_timings.update(observation_id=observation["observation_id"], item_index=index)
+                hit, item_arch_ms, item_insp_ms = self._decide(
+                    item, archive, failed, body_receipt,
+                    deadline=deadline, semantic_snapshot_id=semantic_snapshot_id,
+                    timings=item_timings, memo=memo,
+                )
+                decided[key] = hit
+                reused += int(item_timings.get("verdict_reused", 0))
+                archive_ms += item_arch_ms
+                inspect_ms += item_insp_ms
+                window_cache_hits += int(item_timings.get("window_cache_hits", 0))
+                window_cache_misses += int(item_timings.get("window_cache_misses", 0))
+                semantic_ms += float(item_timings.get("semantic_ms", 0.0))
+                if observation:
+                    status = item_timings.get("semantic_status")
+                    if item_timings.get("verdict_reused"):
+                        status = "reused"
+                    elif status not in ("queued", "dropped"):
+                        status = "not_submitted"
+                    observation[status] += 1
+                    hit.observation = observation["observation_id"], index, status
+                if hit.inspection_failure:
+                    failure = failure or hit.inspection_failure
+            else:
                 cached += 1
-                continue
-            decided[key] = self._decide(item, archive, failed, body_receipt)
-            actions.append(decided[key].actionable)
-            if decided[key].actionable != "ALLOW":
-                fresh_nonallow = True
-                blocked_items.append(
-                    (item, tuple(rule for _, rule, _ in decided[key].findings)))
-            elif item.category == "user_prompt":
-                position = locate(item.location)
-                if position is not None:
-                    safe_user_positions.append(position)
-        action = max(actions, key=_RANK.__getitem__, default="ALLOW")
-        reason = ("WIRE_PARSE_FAILED" if failed else "REQUIRED_CHECKS_COMPLETE"
-                  if action == "ALLOW" else "SENSITIVE_OR_AMBIGUOUS_CONTENT")
-        late = not self.capture_only and time.perf_counter() - began > _DECISION_BUDGET_SECONDS
-        if late:  # the pipe would block it anyway; record that, not an allow
+                if observation:
+                    observation["reused"] += 1
+            inspected.append((binding, hit, same_body is not None))
+
+        # Re-evaluate membership even on cache hits. Neither an upgraded action
+        # nor a history proof for a standalone item can be inferred from a peer.
+        upgrades = ({} if failure else correlate_records(
+            items, [hit.verdict for _, hit, _ in inspected], self.gate))
+        action = "ALLOW"
+        for index, (binding, hit, repeated) in enumerate(inspected):
+            item = items[index]
+            effective = max(hit.actionable, upgrades.get(index, "ALLOW"), key=_RANK.__getitem__)
+            action = max(action, effective, key=_RANK.__getitem__)
+            is_new = isinstance(hit, _Decided)
+            history.note(
+                item, binding, effective,
+                policy=hit.policy if is_new and hit.verdict is not None else None,
+                findings=hit.findings if is_new else None,
+                repeated=repeated, correlated=effective != hit.actionable,
+            )
+
+        if failure:
+            action = "BLOCK"
+        reason = failure or ("REQUIRED_CHECKS_COMPLETE" if action == "ALLOW" else _SENSITIVE)
+        late = failure == _DEADLINE or self._expired(began, deadline)
+        if late:
             action, reason = "BLOCK", _DEADLINE
         # A denied turn must never reach the model. On a later, safe user turn,
         # old blocked items may be replaced in that new request's history. A
         # fresh non-ALLOW item still denies the entire request.
-        history_recovery = ((claude_history or (valid_ids and not wire.incremental)) and not self.redact_on_block
-                            and action in ("BLOCK", "REVIEW") and not failed and not late
-                            and historical_blocked
-                            and not fresh_nonallow
-                            and all(locate(item.location) is not None
-                                    for item, _ in historical_blocked)
-                            and any(position > max(historical_boundaries)
-                                    for position in safe_user_positions))
-        # Redact mode: a BLOCK verdict becomes an allow of the cleaned body.
-        # Item-level records keep the BLOCK truth; the envelope carries the
-        # cleaned payload for the decision layer. Unresolvable redaction or a
-        # payload that still contains blocked item bytes keeps the deny.
+        history_recovery = not self.redact_on_block and history.recoverable
+        legacy_redaction = self.redact_on_block and action == "BLOCK" and request.protocol == "http"
         redacted_payload: str | None = None
-        if (history_recovery or
-                (self.redact_on_block and action == "BLOCK" and not failed and not late
-                 and request.protocol == "http")):
-            try:
-                targets = [(item.location.removesuffix("#base64-decoded"), rules) for item, rules in
-                           (historical_blocked if history_recovery else blocked_items)]
-                if targets:
-                    serialized = redact_raw_json(raw, targets, strings_only=bool(codex))
-                    clean_wire, clean_items, clean_failed = self._items(serialized, request.protocol)
-                    _, clean_engine = self.gate._prepare()
-                    complete_verdict = clean_engine.inspect_text(serialized.decode("utf-8"))
-                    if (not clean_failed and clean_wire is not None
-                            and (self.allowed_formats is None
-                                 or clean_wire.format in self.allowed_formats)
-                            and self.gate.actionable(complete_verdict) == "ALLOW"
-                            and all(self._decide(item, archive, False, body_receipt).actionable
-                                    == "ALLOW" for item in clean_items)):
-                        redacted_payload = serialized.decode("utf-8")
-            except (KeyError, ValueError, TypeError, UnicodeError):
-                redacted_payload = None
-        if history_recovery and redacted_payload is not None:
-            action, reason = "ALLOW", "HISTORICAL_BLOCK_SCRUBBED"
-            if time.perf_counter() - began > _DECISION_BUDGET_SECONDS:
+        proofs: list[RedactionProof] = []
+        t_hist = time.perf_counter()
+        if not failure and not late and (history_recovery or legacy_redaction):
+            targets = ([(item, ("SENSITIVE",)) for item, _ in history.blocked]
+                       if history_recovery else history.blocked)
+            redacted_payload, failure = self._checked_replacement(
+                document, request.protocol, targets, archive, body_receipt, codex=history.codex,
+                deadline=deadline, semantic_snapshot_id=semantic_snapshot_id, proofs=proofs,
+            )
+            if failure:
+                action, reason = "BLOCK", failure
+            elif history_recovery:
+                action, reason = "ALLOW", "HISTORICAL_BLOCK_SCRUBBED"
+            if failure == _DEADLINE or self._expired(began, deadline):
                 late, action, reason, redacted_payload = True, "BLOCK", _DEADLINE, None
-        records = [self._record(request, result, correlation, action, late)
+        history_recovery_ms = (time.perf_counter() - t_hist) * 1000
+        policy_changed = self.gate.cache_policy_version(semantic_snapshot_id) != policy_cache_version
+        if policy_changed:
+            # A configuration change cannot publish mixed-policy evidence under
+            # the old request namespace. Snapshot publication alone is safe:
+            # this comparison deliberately uses the already pinned snapshot.
+            action, reason, redacted_payload = "BLOCK", _POLICY_CHANGED, None
+        fail_closed = bool(failure or policy_changed)
+        records = [self._record(request, result, correlation, action, fail_closed=late or fail_closed)
                    for result in decided.values()]
         if body_receipt is None and self.archive_full_body:
+            t_a = time.perf_counter()
             body_receipt = archive.save("model_request", raw)
+            archive_ms += (time.perf_counter() - t_a) * 1000
         extra = {"items_total": len(items), "items_new": len(decided), "items_cached": cached,
+                 "verdicts_reused": reused,
                  "history_scrubbed": bool(history_recovery and redacted_payload is not None),
                  "incremental": bool(wire and wire.incremental),
                  "format": wire.format if wire else "unparsed",
                  "limitations": (wire.limitations if wire else ["wire_parse_failed"])[:64],
+                 "parse_ms": round(parse_ms, 3),
+                 "archive_ms": round(archive_ms, 3),
+                 "cache_lookup_ms": round(cache_lookup_ms, 3),
+                 "inspect_ms": round(inspect_ms, 3),
+                 "history_recovery_ms": round(history_recovery_ms, 3),
+                 "window_cache_hits": window_cache_hits,
+                 "window_cache_misses": window_cache_misses,
+                 **({"semantic_ms": round(semantic_ms, 3)} if semantic_ms > 0 else {}),
+                 **({"semantic_snapshot_id": semantic_snapshot_id} if semantic_snapshot_id else {}),
                  **({"deadline_exceeded": True} if late else {})}
+        if observation:
+            observation["not_submitted"] += len(items) - len(inspected)
+            extra["observation_id"] = observation["observation_id"]
+            for key in ("queued", "dropped", "reused", "not_submitted"):
+                extra["semantic_" + key] = observation[key]
+        if upgrades:
+            extra.update(record_rule="PII_SAME_RECORD", record_item_count=len(upgrades),
+                         record_item_indices=sorted(upgrades)[:64])
+        if failure:
+            extra["inspection_failure"] = failure
+            extra["items_unchecked"] = len(items) - len(inspected)
+        if failure or late:
+            extra["retryable"] = reason in (_DEADLINE, "INSPECTION_FAILED")
         if history_recovery and redacted_payload is not None:
             extra["forwarded_body_hmac"] = archive.keyed_digest(redacted_payload.encode("utf-8"))
-            extra["history_replacement_count"] = len(historical_blocked)
+            extra["history_replacement_count"] = len(history.blocked)
         envelope = self._envelope(request, raw, archive, body_receipt, correlation, action,
-                                  began, extra, late)
+                                  began, extra, late, fail_closed=fail_closed)
         records.append(envelope)
+        t_write = time.perf_counter()
         self.writer.write(records)
-        # Cached only once recorded, so a failed write never hides an item later.
-        user_positions = [locate(item.location) for item in items
-                          if item.category == "user_prompt"]
-        known_positions = [position for position in user_positions if position is not None]
-        for key, result in decided.items():
-            item_position = locate(result.item.location)
-            boundary = (max([*known_positions, item_position] if item_position is not None
-                            else known_positions, default=None)
-                        if result.actionable != "ALLOW" else None)
-            cached_item = CachedItem(result.receipt.record_id, result.content_hmac,
-                                     result.actionable, request.request_id,
-                                     result.item.location, boundary, turn_id)
-            self.cache.put(session, key, cached_item)
-            if key in delta_keys and result.actionable in ("BLOCK", "REVIEW") and not failed and not late:
-                self.cache.put(session, delta_keys[key], cached_item)
-            if (claude_history and result.actionable != "ALLOW"
-                    and result.item.category in ("user_prompt", "tool_output")
-                    and result.item.payload.rstrip(b" \t\r\n") != result.item.payload):
-                canonical = replace(result.item,
-                                    payload=result.item.payload.rstrip(b" \t\r\n"))
-                self.cache.put(session, self._cache_key(canonical), cached_item)
-        self.cache.remember_body(session, body_key, action, request.request_id, redacted_payload)
-        return CollectionResult(action, reason, records, envelope, redacted_payload)
+        audit_write_ms = (time.perf_counter() - t_write) * 1000
+        audit_late = not late and self._expired(began, deadline)
+        if audit_late:
+            late, action, reason, redacted_payload = True, "BLOCK", _DEADLINE, None
+            records, envelope = self._record_audit_timeout(records, envelope, began)
+        # Publish only after all mandatory inspections, replacement checks and
+        # the audit completed. A rejected attempt is not necessarily a policy denial.
+        def publish():
+            if (action == "BLOCK" and reason == _SENSITIVE and redacted_payload is None
+                    and not self.capture_only and self.gate.config.mode == "enforce"
+                    and history.enabled):
+                history.commit_denials(request.request_id, items)
+            for key, result in decided.items():
+                # A tool argument may precede its result by one request. Keep
+                # checking denied paths until a paired output can establish
+                # why the path belongs to a previously refused turn.
+                if (history.claude and result.item.category == "tool_call_args"
+                        and result.actionable != "ALLOW"):
+                    continue
+                self.cache.put(cache_session, key, CachedItem(
+                    result.receipt.record_id, result.content_hmac, result.actionable,
+                    request.request_id, result.item.location, result.verdict,
+                ))
+            self.cache.remember_body(cache_session, body_key, action, request.request_id, redacted_payload,
+                                     proof=proofs[0] if proofs else None)
+
+        def revoke(reason: str):
+            # Only correct tentative allows. A failed outer audit must never
+            # publish a retry decision or authorize a historical replacement.
+            denied = supersede(records, reason)
+            if denied:
+                self.writer.write(denied)
+
+        if not late and not fail_closed:
+            if budget:
+                budget.defer(publish, revoke)
+            else:
+                publish()
+        timings = {
+            "parse_ms": round(parse_ms, 3),
+            "archive_ms": round(archive_ms, 3),
+            "cache_lookup_ms": round(cache_lookup_ms, 3),
+            "inspect_ms": round(inspect_ms, 3),
+            "history_recovery_ms": round(history_recovery_ms, 3),
+            "audit_write_ms": round(audit_write_ms, 3),
+            "verdicts_reused": reused,
+            "semantic_ms": round(semantic_ms, 3),
+            "window_cache_hits": window_cache_hits,
+            "window_cache_misses": window_cache_misses,
+            "total_ms": round((time.perf_counter() - began) * 1000, 3),
+        }
+        return CollectionResult(action, reason, records, envelope, redacted_payload, timings,
+                                cache_session=cache_session)
+
+    def _checked_replacement(
+        self, document: _RequestJSON, protocol: str, targets: list[tuple[CollectedItem, tuple[str, ...]]],
+        archive, body_receipt: ArchiveReceipt | None, *, codex: bool,
+        deadline: float | None, semantic_snapshot_id: str | None,
+        proofs: list[RedactionProof] | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Only return a replacement after both wire and individual checks finish."""
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, _DEADLINE
+        try:
+            replacement = _redact_request(
+                document, [(item.location.removesuffix("#base64-decoded"), rules)
+                           for item, rules in targets], strings_only=codex, proofs=proofs,
+            )
+            wire, items, failed = self._request_items(replacement, protocol)
+            if (not targets or failed or wire is None or
+                    (self.allowed_formats is not None and wire.format not in self.allowed_formats)):
+                return None, _RECHECK_FAILED
+            text = replacement.raw.decode("utf-8")
+        except (KeyError, ValueError, TypeError, UnicodeError):
+            return None, _RECHECK_FAILED
+        _, engine = self.gate._prepare()
+        verdict = inspect_safely(engine.inspect_text, text, deadline=deadline,
+                                 source_category="request_envelope",
+                                 semantic_snapshot_id=semantic_snapshot_id)
+        if verdict.inspection_failure or self.gate.actionable(verdict) != "ALLOW":
+            return None, verdict.inspection_failure or _RECHECK_FAILED
+        # Always perform a separate post-rewrite pass. The initial memo cannot
+        # authorize the replacement or suppress any of its mandatory checks.
+        memo: dict[tuple, DLPVerdict] = {}
+        verdicts = []
+        for item in items:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None, _DEADLINE
+            checked, _, _ = self._decide(
+                item, archive, False, body_receipt,
+                deadline=deadline, semantic_snapshot_id=semantic_snapshot_id, memo=memo,
+            )
+            if checked.inspection_failure or checked.actionable != "ALLOW":
+                return None, checked.inspection_failure or _RECHECK_FAILED
+            verdicts.append(checked.verdict)
+        if correlate_records(items, verdicts, self.gate):
+            return None, _RECHECK_FAILED
+        return text, None
 
     def supersede(self, result: CollectionResult, reason: str) -> None:
         """The pipe overrode an allow: record the denial and answer the guard's
@@ -456,48 +516,52 @@ class NativeRequestCollector:
         if self.capture_only:
             raise ValueError("capture-only observations cannot be superseded as enforcement")
         envelope = result.envelope
-        self.writer.write(supersede(result.records, reason))
-        key = envelope["request_sha256"]
-        if self.scrub_codex_denied_history:
-            key = f"{envelope['protocol']}:{key}"
-        self.cache.remember_body(envelope["guard_session_id"], key,
+        # Revoke the earlier authorization even if the corrective audit fails.
+        key = f"{envelope['protocol']}:{envelope['request_sha256']}"
+        self.cache.remember_body(result.cache_session or envelope["guard_session_id"], key,
                                  "BLOCK", envelope["request_id"])
+        self.writer.write(supersede(result.records, reason))
 
     @staticmethod
     def _items(raw: bytes, protocol: str) -> tuple[WireRequest | None, list[CollectedItem], bool]:
+        return NativeRequestCollector._request_items(_RequestJSON(raw), protocol)
+
+    @staticmethod
+    def _request_items(document: _RequestJSON, protocol: str) -> tuple[WireRequest | None, list[CollectedItem], bool]:
         """Items to decide. A delta (`previous_response_id`) carries only new items,
         which are itemized like a full body and flagged incremental on the
         envelope; an unparsed body is one whole-body `unknown` item, plus one item
         per inline base64 payload, which that text omits."""
+        raw = document.raw
         try:
-            # JSON libraries normally keep the last duplicate key. An earlier
-            # shadowed value would still go on the wire but vanish from the
-            # itemized view, so reject duplicate keys at every nesting level.
-            def unique_pairs(pairs):
-                value = {}
-                for key, item in pairs:
-                    if key in value:
-                        raise ValueError("duplicate JSON key")
-                    value[key] = item
-                return value
-
-            json.loads(raw, object_pairs_hook=unique_pairs)
-            wire = parse_wire_request(raw, protocol=protocol)
-        except (ValueError, UnicodeError):
+            wire = _parse_wire_request(document, protocol=protocol)
+        except (ValueError, TypeError):
             return None, [CollectedItem("unknown", "/", raw, "", None, inspectable=False)], True
         if wire.format != "unknown":
             return wire, wire.items, False
-        body = json.loads(raw)
-        view = metadata_view(body) if isinstance(body, dict) else body
+        body = document.body
+        view = metadata_view(body)
         urls = [url for url in data_urls(body) if url.base64]
         return wire, [CollectedItem("unknown", "/", raw, "\n".join(leaves(view)), None),
                       *(data_url_item("unknown", f"/#{index}", url)
                         for index, url in enumerate(urls))], False
 
-    def _decide(self, item: CollectedItem, archive, failed: bool,
-                body_receipt: ArchiveReceipt | None = None) -> _Decided:
+    def _decide(
+        self,
+        item: CollectedItem,
+        archive,
+        failed: bool,
+        body_receipt: ArchiveReceipt | None = None,
+        *,
+        deadline: float | None = None,
+        semantic_snapshot_id: str | None = None,
+        timings: dict[str, float | int | str] | None = None,
+        memo: dict[tuple, DLPVerdict] | None = None,
+    ) -> tuple[_Decided, float, float]:
         began = time.perf_counter()
+        t_arch = time.perf_counter()
         receipt = body_receipt or archive.save(item.archive_kind, item.payload)
+        item_arch_ms = 0.0 if body_receipt is not None else (time.perf_counter() - t_arch) * 1000
         content_hmac = archive.keyed_digest(item.payload)
         if item.archive_kind == "attachment":
             match_hmac = content_hmac
@@ -506,10 +570,27 @@ class NativeRequestCollector:
                 normalize_match_text(item.category, item.match_text).encode("utf-8"))
         else:
             match_hmac = None
-        _, engine = self.gate._prepare()
-        verdict = (None if not item.inspectable
-                   else engine.inspect_file_bytes(item.file_name, item.payload) if item.file_name
-                   else engine.inspect_text(item.inspect_text))
+        t_insp = time.perf_counter()
+        verdict = None
+        if item.inspectable:
+            # Exact inputs only. This dictionary dies with the current pass.
+            key = (item.category, item.role, item.file_name,
+                   item.payload if item.file_name else item.inspect_text)
+            if memo is not None and key in memo:
+                verdict = memo[key]
+                if timings is not None:
+                    timings["verdict_reused"] = 1
+            else:
+                _, engine = self.gate._prepare()
+                detector, args = ((engine.inspect_file_bytes, (item.file_name, item.payload))
+                                  if item.file_name else (engine.inspect_text, (item.inspect_text,)))
+                verdict = inspect_safely(
+                    detector, *args, deadline=deadline, source_category=item.category,
+                    timings=timings, semantic_snapshot_id=semantic_snapshot_id,
+                )
+                if memo is not None and not verdict.inspection_failure:
+                    memo[key] = verdict
+        item_insp_ms = (time.perf_counter() - t_insp) * 1000
         findings: list = list(item.findings)
         if item.category == "tool_call_args" and item.tool_name:
             # inspect_text is "tool_name=<name>\n" + the argument leaves, as on the hook.
@@ -517,30 +598,28 @@ class NativeRequestCollector:
                                                      [item.inspect_text.partition("\n")[2]]))
         if failed:
             findings.append(_PARSE_FAILED)
-        claude_uninspectable = any(rule == "CLAUDE_ATTACHMENT_UNINSPECTABLE"
-                                   for _, rule, _ in findings)
-        actionable = ("BLOCK" if failed or claude_uninspectable
-                      else self.gate.actionable(verdict or _NOT_INSPECTED, tuple(findings)))
-        return _Decided(item, receipt, content_hmac, match_hmac, verdict, tuple(findings),
-                        actionable, (time.perf_counter() - began) * 1000)
+        policy = self.gate.evaluate_policy(verdict or _NOT_INSPECTED, tuple(findings))
+        decided = _Decided(item, receipt, content_hmac, match_hmac, verdict, tuple(findings),
+                           policy, (time.perf_counter() - began) * 1000)
+        return decided, item_arch_ms, item_insp_ms
 
     def _route(self, action: str, late: bool = False,
                fail_closed: bool = False) -> tuple[str, bool | None]:
-        if self.capture_only:
-            return "not_enforceable", None
-        if late or fail_closed:  # capture failures and deadlines block in either mode
-            return "deny", False
-        if self.gate.config.mode == "observe":
-            return "observe_allow", True
-        return ("allow", True) if action == "ALLOW" else ("deny", False)
+        return route_decision(action, mode=self.gate.config.mode,
+                              capture_only=self.capture_only, failed=late or fail_closed)
 
     def _record(self, request: GuardRequest, result: _Decided, correlation: dict,
-                action: str, late: bool = False) -> dict:
+                action: str, *, fail_closed: bool = False) -> dict:
         item = result.item
-        route_decision, released = self._route(action, late)
+        route_decision, released = self._route(action, fail_closed=fail_closed)
         extra = {"tool_executed_before_decision": True} if item.category == "tool_output" else {}
         if self.shared_request_archive:
             extra["shared_request_archive"] = True
+        if result.policy.coverage_gaps:
+            extra["coverage_gaps"] = list(result.policy.coverage_gaps)[:64]
+        if result.observation:
+            trace, index, state = result.observation
+            extra.update(observation_id=trace, item_index=index, semantic_submission=state)
         return build_record(
             route="native", route_event="model.request", protocol=request.protocol,
             category=item.category, location=item.location, collection="content",
@@ -570,7 +649,8 @@ class NativeRequestCollector:
             correlation=correlation, policy_version=self.policy_version,
             gate_mode="observe" if self.capture_only else self.gate.config.mode,
             elapsed_ms=(time.perf_counter() - began) * 1000,
-            extra=extra, content_bytes=len(raw))
+            extra=extra, content_bytes=len(raw),
+            findings=(("PII", "PII_SAME_RECORD", 1.0),) if extra.get("record_rule") else ())
 
 
 class NativeCollectionEngine:
@@ -581,7 +661,8 @@ class NativeCollectionEngine:
                  capture_only: bool = False, shared_request_archive: bool = False,
                  allowed_formats: frozenset[str] | None = None,
                  scrub_denied_history: bool = False,
-                 scrub_codex_denied_history: bool = False):
+                 scrub_codex_denied_history: bool = False,
+                 semantic_runtime=None):
         if capture_only and not archive_full_body:
             raise ValueError("capture_only requires archive_full_body")
         if shared_request_archive and not archive_full_body:
@@ -592,7 +673,7 @@ class NativeCollectionEngine:
             config = replace(config, mode=mode)
         path = (collection_file or getattr(config, "collection_file", None)
                 or config.audit_file.parent / "collection.jsonl")
-        self.gate = CodexHookGate(config)
+        self.gate = CodexHookGate(config, semantic_runtime=semantic_runtime)
         self.capture_only = capture_only
         # The pipe path has a 2 s deadline; the capture-only path still benefits
         # from a prepared archive and engine before its first observation.
@@ -610,38 +691,61 @@ class NativeCollectionEngine:
     def _evaluate_network_egress(self, request) -> tuple[GuardDecision, dict | None]:
         """Inspect non-model outbound HTTP/WS/TCP/UDP traffic with the shared 4-layer DLP."""
         began = time.perf_counter()
+        deadline = clamp_deadline(time.monotonic() + DECISION_DEADLINE_SECONDS)
         text = request.payload_utf8 or ""
-        _, engine = self.gate._prepare()
-        verdict = engine.inspect_text(text)
-        actionable = self.gate.actionable(verdict, ())
-        matched_rules = sorted(verdict.rule_ids)
+        if request.completeness != "complete":
+            # A partial capture cannot support a content conclusion. Do not
+            # enqueue the fragment for observation or report a policy match.
+            policy = PolicyDecision.failed("INCOMPLETE_CONTENT")
+            matched_rules = []
+        else:
+            _, engine = self.gate._prepare()
+            try:
+                snapshot_id = engine.decision_snapshot()
+            except Exception as error:
+                verdict = DLPVerdict.failed(timed_out=isinstance(error, TimeoutError))
+            else:
+                verdict = inspect_safely(
+                    engine.inspect_text, text, deadline=deadline, source_category="network_egress",
+                    semantic_snapshot_id=snapshot_id,
+                )
+            policy = self.gate.evaluate_policy(verdict)
+            matched_rules = sorted(verdict.rule_ids)
         # Also inspect JSON leaf strings (e.g. non-model JSON POST/PUT/WS bodies)
         # so JSON-escaped secrets like `password=\"...\"` are caught cleanly.
-        json_candidate = text
-        sep_idx = text.find("\n\n")
-        if sep_idx >= 0:
-            json_candidate = text[sep_idx + 2:].strip()
-        elif text.lstrip().startswith(("{", "[")):
-            json_candidate = text.strip()
-        if json_candidate.startswith(("{", "[")):
+        json_candidate = text.strip()
+        if not json_candidate.startswith(("{", "[")):
+            # The native HTTP projection uses LF even when JSON contains CRLF.
+            # Prefer the first boundary so a blank line inside the body cannot
+            # hide its opening token or earlier fields from the JSON decoder.
+            boundary = re.search(r"\r?\n\r?\n", text)
+            if boundary:
+                json_candidate = text[boundary.end():].strip()
+        if not policy.inspection_failure and json_candidate.startswith(("{", "[")):
             try:
-                parsed = json.loads(json_candidate)
+                parsed = parse_json_bytes(json_candidate.encode("utf-8"))
+            except json.JSONDecodeError:
+                # Arbitrary non-JSON traffic can also start with '[' or '{'.
+                parsed = None
             except ValueError:
+                policy = PolicyDecision.failed("WIRE_PARSE_FAILED")
                 parsed = None
             if parsed is not None:
-                from .codex_hook_gate import leaves
                 leaf_text = "\n".join(leaves(parsed))
                 if leaf_text:
-                    leaf_verdict = engine.inspect_text(leaf_text)
-                    leaf_action = self.gate.actionable(leaf_verdict, ())
+                    leaf_verdict = inspect_safely(
+                        engine.inspect_text, leaf_text, deadline=deadline, source_category="network_egress",
+                        semantic_snapshot_id=snapshot_id,
+                    )
+                    leaf_policy = self.gate.evaluate_policy(leaf_verdict)
                     matched_rules = sorted(set(matched_rules) | set(leaf_verdict.rule_ids))
-                    if leaf_action == "BLOCK" or (leaf_action == "REVIEW" and actionable == "ALLOW"):
-                        actionable = leaf_action
+                    if leaf_policy.inspection_failure or _RANK[leaf_policy.action] > _RANK[policy.action]:
+                        policy = leaf_policy
         elapsed_ms = (time.perf_counter() - began) * 1000
-        late = (time.perf_counter() - began) > DECISION_DEADLINE_SECONDS
-        allowed = (not late) and (actionable == "ALLOW" or self.gate.config.mode == "observe")
+        late = time.monotonic() >= deadline
+        allowed = not late and policy.released
         decision = "allow" if allowed else "deny"
-        reason = (_DEADLINE if late else "OK" if allowed else "SENSITIVE_NETWORK_EGRESS")
+        reason = _DEADLINE if late else policy.inspection_failure or ("OK" if allowed else "SENSITIVE_NETWORK_EGRESS")
         row = {
             "route": "native",
             "route_event": "network.egress",
@@ -649,11 +753,12 @@ class NativeCollectionEngine:
             "request_id": request.request_id,
             "guard_session_id": request.guard_session_id,
             "destination": request.destination,
+            "capture_completeness": request.completeness,
             "content_bytes": len(text.encode("utf-8", "surrogatepass")),
-            "actionable_decision": actionable,
+            "actionable_decision": policy.action,
             "matched_rule_ids": matched_rules,
             "decision": decision,
-            "action": actionable,
+            "action": policy.action,
             "reason": reason,
             "elapsed_ms": round(elapsed_ms, 3),
         }
@@ -669,29 +774,33 @@ class NativeCollectionEngine:
         if self.capture_only:
             raise ValueError("capture_only cannot serve pipe enforcement decisions")
         if request.kind == "network.egress":
-            return self._evaluate_network_egress(request)
+            with request_scope(seconds=DECISION_DEADLINE_SECONDS,
+                               inspection_seconds=DECISION_DEADLINE_SECONDS):
+                return self._evaluate_network_egress(request)
         if request.kind != "model.request":
             return GuardDecision(request_id=request.request_id, decision="allow", action="none",
                                  reason="CONTROL", policy_version=self.policy.version), None
-        began = time.perf_counter()
+        with request_scope(seconds=DECISION_DEADLINE_SECONDS,
+                           inspection_seconds=_DECISION_BUDGET_SECONDS) as budget:
+            return self._evaluate_model(request, budget)
+
+    def _evaluate_model(self, request, budget) -> tuple[GuardDecision, dict]:
         result = self.collector.collect(request)
         redacted = result.redacted_payload
-        # Observe mode allows, except past the deadline, where the pipe blocks anyway.
-        # Redact mode allows with the cleaned payload attached.
+        # Observation can release a completed policy match. Failed inspections
+        # never yield a releasable envelope or an approved replacement.
         allowed = (result.action == "ALLOW"
                    or (self.gate.config.mode == "observe"
-                       and result.reason not in (_DEADLINE, "INCOMPLETE_CONTENT"))
+                       and result.envelope.get("released_by_route") is True)
                    or redacted is not None)
-        if allowed and time.perf_counter() - began > DECISION_DEADLINE_SECONDS:
+        if budget.expired() and result.reason != _DEADLINE:
             allowed, redacted = False, None
-            try:  # the rows were written in time, the decision was not
-                self.collector.supersede(result, _DEADLINE)
-            except Exception:
-                pass
+            budget.cancel(_DEADLINE)
             result = replace(result, action="BLOCK", reason=_DEADLINE,
                              envelope={**result.envelope, "route_decision": "deny",
                                        "released_by_route": False,
                                        "extra": {**result.envelope.get("extra", {}),
+                                                 "deadline_exceeded": True, "retryable": True,
                                                  "superseded_reason": _DEADLINE}})
         decision = "allow" if allowed else "deny"
         row = {**result.envelope, "decision": decision, "action": result.action,

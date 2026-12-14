@@ -595,19 +595,19 @@ def test_late_decision_is_recorded_as_the_pipe_will_enforce_it(tmp_path, monkeyp
     assert engine.collector.collect(_request(_body("http_turn1"), 2)).action == "BLOCK"
 
 
-def test_pipe_deadline_supersedes_an_allow(tmp_path, monkeypatch):
+def test_expired_outer_budget_cannot_publish_a_tentative_allow_or_retry_denial(tmp_path, monkeypatch):
     engine = _engine(tmp_path)
-    monkeypatch.setattr(native, "DECISION_DEADLINE_SECONDS", 0.0)
-    decision, row = engine.evaluate(_request(_body("http_turn1"), 1))
+    with monkeypatch.context() as expired:
+        expired.setattr(native, "DECISION_DEADLINE_SECONDS", 0.0)
+        decision, row = engine.evaluate(_request(_body("http_turn1"), 1))
     assert (decision.decision, decision.redacted_payload, row["action"], row["reason"]) == (
         "deny", None, "BLOCK", "DECISION_DEADLINE_EXCEEDED")
     assert row["released_by_route"] is False
-    rows = _rows(tmp_path)
-    superseding = [r for r in rows if r["extra"].get("superseded_reason")]
-    assert superseding and len(superseding) == len(rows) // 2
-    assert all(not r["released_by_route"] for r in superseding)
+    # The collector now sees the outer deadline before checking the body.
+    assert all(r["route_decision"] == "deny" for r in _rows(tmp_path))
+    assert not engine.collector.cache._bodies and not engine.collector.cache._denials
     again = engine.collector.collect(_request(_body("http_turn1"), 2))
-    assert (again.action, again.reason) == ("BLOCK", "DUPLICATE_INVOCATION")
+    assert (again.action, again.reason) == ("ALLOW", "REQUIRED_CHECKS_COMPLETE")
 
 
 def test_superseding_audit_error_cannot_release_a_late_decision(tmp_path, monkeypatch):

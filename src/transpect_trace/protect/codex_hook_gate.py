@@ -28,18 +28,23 @@ event, an inspection error, an archive or audit failure all deny.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 
 from .archive import ArchiveReceipt, EncryptedRequestArchive
 from . import collection as col
-from .content_dlp import ContentDLPEngine, DLPVerdict, decide, fuse
+from .content_dlp import ContentDLPEngine, DLPVerdict, fuse, inspect_safely
+# Public module-level scoring helper used alongside fuse by policy consumers.
+from .content_dlp import decide as decide
+from .decision_policy import POLICY_VERSION, PolicyDecision, evaluate_policy
 from .tool_policy import DEFAULT_ALLOWED_HOSTS, ToolPolicy
 
 CONFIG_SCHEMA = "transpect.codex-hook-gate/1.0"
@@ -72,13 +77,37 @@ DEFAULT_ENFORCED_CATEGORIES = ("SECRET", "PII", "INTERNAL_DOC", "SOURCE_CODE",
                                "INSPECTION_ERROR", "SENSITIVE_PATH",
                                "NETWORK_EGRESS", "GATE_TAMPER")
 DEFAULT_ADVISORY_RULE_IDS = ("CODE_STRUCTURE", "ENTROPY_TOKEN", "ENTROPY_TOKEN_DECODED",
-                             "IMAGE_UNINSPECTED")
+                             "IMAGE_UNINSPECTED",
+                             "SEMANTIC_SIMILAR_ONLY", "SEMANTIC_CORROBORATED_OBSERVE")
 DEFAULT_OVERRIDE_TTL = 600
-_UNINSPECTABLE = {"INSPECTION_FAILED", "TEXT_UNINSPECTABLE", "FILE_UNINSPECTABLE"}
+_SEMANTIC_MODES = frozenset(("off", "observe", "enforce"))
+_SEMANTIC_BACKENDS = frozenset(("lexical", "onnxruntime", "openvino", "sentence_transformers"))
 _EVENT_NAME = re.compile(rb'"hook_event_name"\s*:\s*"([A-Za-z]{1,64})"')
 _DATA_URL = re.compile(r"^data:[\w.+/-]+;base64,", re.I)
 _META_FIELDS = ("session_id", "turn_id", "tool_use_id", "tool_name", "agent_id",
                 "agent_type", "permission_mode")
+
+
+def _semantic_analyzer(backend: str, model_dir: Path | None, model_id: str | None = None):
+    """Use the same analyzer for building a snapshot and serving requests."""
+    if backend not in _SEMANTIC_BACKENDS:
+        raise ValueError("semantic_backend must be lexical, onnxruntime, openvino or sentence_transformers")
+    if backend == "lexical":
+        if model_dir is not None or model_id is not None:
+            raise ValueError("lexical does not accept semantic_model_dir or semantic_model_id")
+        from .semantic_index import LexicalAnalyzer
+        return LexicalAnalyzer()
+    if model_dir is None:
+        raise ValueError("semantic_model_dir must name a local model directory")
+    if not model_dir.is_dir():
+        raise ValueError("semantic_model_dir does not exist")
+    from .semantic_runtime import (DEFAULT_EMBEDDING_MODEL, OnnxLocalEmbedder,
+                                   SentenceTransformerLocalEmbedder)
+    if backend == "sentence_transformers":
+        return SentenceTransformerLocalEmbedder(str(model_dir))
+    provider = "OpenVINOExecutionProvider" if backend == "openvino" else "CPUExecutionProvider"
+    return OnnxLocalEmbedder(model_dir, model_id=DEFAULT_EMBEDDING_MODEL if model_id is None else model_id,
+                             provider=provider)
 
 
 @dataclass(frozen=True)
@@ -99,12 +128,50 @@ class GateConfig:
     # Redact mode: BLOCK-classified items are replaced with placeholders and
     # the cleaned request is allowed, instead of denying the whole request.
     redact_on_block: bool = False
+    # Optional explicit exact-fingerprint ContentIndex JSON (independent of desktop registration).
+    content_index_file: Path | None = None
+    # Optional explicit local semantic index snapshot directory and mode.
+    semantic_index_directory: Path | None = None
+    semantic_mode: str = "off"
+    semantic_enforced_scopes: frozenset[str] = frozenset()
+    semantic_model_dir: Path | None = None
+    semantic_backend: str = "onnxruntime"
+    semantic_thresholds_file: Path | None = None
+    # Enable chunk-level detection evidence reuse inside long content items.
+    enable_window_cache: bool = True
 
     _FIELDS = frozenset(("schema", "mode", "archive_directory", "audit_file",
                          "registration_directory", "enforced_categories",
                          "advisory_rule_ids", "review_override_ttl_seconds",
                          "override_directory", "egress_allowed_hosts",
-                         "protected_paths", "collection_file", "redact_on_block"))
+                         "protected_paths", "collection_file", "redact_on_block",
+                         "content_index_file", "semantic_index_directory",
+                         "semantic_mode", "semantic_enforced_scopes",
+                         "semantic_model_dir", "semantic_backend",
+                         "semantic_thresholds_file", "enable_window_cache"))
+
+    def __post_init__(self) -> None:
+        # Apply the same validation to Python callers and JSON configuration.
+        if not isinstance(self.mode, str) or self.mode not in MODES:
+            raise ValueError("gate mode must be enforce or observe")
+        if not isinstance(self.semantic_mode, str) or self.semantic_mode not in _SEMANTIC_MODES:
+            raise ValueError("semantic_mode must be off, observe or enforce")
+        if not isinstance(self.semantic_backend, str) or self.semantic_backend not in _SEMANTIC_BACKENDS:
+            raise ValueError("unsupported semantic_backend")
+        if self.semantic_backend == "lexical" and self.semantic_model_dir is not None:
+            raise ValueError("lexical does not accept semantic_model_dir")
+        if not isinstance(self.enable_window_cache, bool):
+            raise ValueError("enable_window_cache must be a boolean")
+        if (not isinstance(self.semantic_enforced_scopes, frozenset)
+                or len(self.semantic_enforced_scopes) > 256
+                or any(not isinstance(scope, str) or not scope.strip()
+                       for scope in self.semantic_enforced_scopes)):
+            raise ValueError("semantic_enforced_scopes must be a frozenset of non-empty strings")
+        for name in ("content_index_file", "semantic_index_directory", "semantic_model_dir",
+                     "semantic_thresholds_file"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, Path):
+                raise ValueError(f"{name} must be a Path or None")
 
     @classmethod
     def load(cls, path: Path) -> "GateConfig":
@@ -133,6 +200,19 @@ class GateConfig:
             collection = cls._resolve(base, collection)
         elif collection is not None and "collection_file" in value:
             raise ValueError("collection_file must be a path or null")
+        content_index = value.get("content_index_file")
+        semantic_dir = value.get("semantic_index_directory")
+        semantic_model = value.get("semantic_model_dir")
+        semantic_thresholds = value.get("semantic_thresholds_file")
+        semantic_mode = value.get("semantic_mode", "off")
+        if not isinstance(semantic_mode, str) or semantic_mode not in _SEMANTIC_MODES:
+            raise ValueError("semantic_mode must be off, observe or enforce")
+        semantic_backend = value.get("semantic_backend", "onnxruntime")
+        if not isinstance(semantic_backend, str) or not semantic_backend:
+            raise ValueError("semantic_backend must be a non-empty string")
+        enable_window_cache = value.get("enable_window_cache", True)
+        if not isinstance(enable_window_cache, bool):
+            raise ValueError("enable_window_cache must be a boolean")
         return cls(
             mode=mode,
             archive_directory=cls._resolve(base, value["archive_directory"]),
@@ -150,6 +230,18 @@ class GateConfig:
                                             DEFAULT_ALLOWED_HOSTS),
             protected_paths=tuple(sorted(cls._names(value.get("protected_paths"), ()))),
             collection_file=collection,
+            content_index_file=(cls._resolve(base, content_index)
+                                if content_index is not None else None),
+            semantic_index_directory=(cls._resolve(base, semantic_dir)
+                                      if semantic_dir is not None else None),
+            semantic_mode=semantic_mode,
+            semantic_enforced_scopes=cls._names(value.get("semantic_enforced_scopes"), ()),
+            semantic_model_dir=(cls._resolve(base, semantic_model)
+                                if semantic_model is not None else None),
+            semantic_backend=semantic_backend,
+            semantic_thresholds_file=(cls._resolve(base, semantic_thresholds)
+                                      if semantic_thresholds is not None else None),
+            enable_window_cache=enable_window_cache,
         )
 
     @staticmethod
@@ -290,24 +382,203 @@ def _metadata(event: dict) -> dict:
 class CodexHookGate:
     """Decide one hook event; construct the engine lazily so observe stays cheap."""
 
-    def __init__(self, config: GateConfig):
+    def __init__(self, config: GateConfig, *, semantic_runtime=None):
         self.config = config
         self._archive: EncryptedRequestArchive | None = None
         self._engine: ContentDLPEngine | None = None
         self._overrides = None
         self._policy_version = "codex-hook-gate/2"
+        self._injected_semantic_runtime = semantic_runtime
+        self._semantic_audit_lock = threading.Lock()
         self.policy = ToolPolicy(allowed_hosts=config.egress_allowed_hosts,
                                  protected_paths=config.protected_paths)
 
+    def _write_semantic_observation(self, record: dict) -> None:
+        """Worker-only observation audit, deliberately separate from send decisions."""
+        fields = {"schema", "timestamp", "time", "observed_at", "snapshot_id", "model_id",
+                  "model_version", "status", "chunks_total", "chunks_checked", "elapsed_ms",
+                  "content_hmac", "content_sha256", "source_category", "matched_doc_ids",
+                  "content_digest", "classifications", "embedding_cache_hits", "embedding_cache_misses",
+                  "observation_id", "item_index", "chunks_reused"}
+        safe = {key: value for key, value in record.items() if key in fields}
+        if isinstance(record.get("matches"), list):
+            safe["matches"] = [
+                {key: value for key, value in match.items()
+                 if key in {"doc_id", "classification", "cosine_score"}}
+                for match in record["matches"] if isinstance(match, dict)
+            ]
+        path = self.config.audit_file.parent / "semantic-observe.jsonl"
+        encoded = json.dumps(safe, ensure_ascii=False, allow_nan=False) + "\n"
+        with self._semantic_audit_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.exists() and path.stat().st_size >= MAX_AUDIT_BYTES:
+                os.replace(path, path.with_suffix(".previous.jsonl"))
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+    def _semantic_thresholds(self):
+        from .semantic_verifier import SemanticThresholds
+
+        path = self.config.semantic_thresholds_file
+        if path is None:
+            return SemanticThresholds()
+        if path.stat().st_size > 16_384:
+            raise ValueError("semantic thresholds configuration exceeds limit")
+
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate semantic threshold key")
+                result[key] = value
+            return result
+
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+        defaults = asdict(SemanticThresholds())
+        if not isinstance(value, dict) or set(value) - set(defaults):
+            raise ValueError("unknown semantic threshold field")
+        for name, number in value.items():
+            if name in ("min_corroboration_signals", "min_verbatim_fragments"):
+                if type(number) is not int or not 1 <= number <= 1024:
+                    raise ValueError(f"{name} must be an integer in 1..1024")
+            elif name == "min_rerank_score" and number is None:
+                continue
+            elif (type(number) not in (int, float) or not math.isfinite(number)
+                  or not 0 <= number <= 1):
+                raise ValueError(f"{name} must be a finite number in 0..1")
+        thresholds = SemanticThresholds(**value)
+        if thresholds.observe_cosine > thresholds.corroborated_cosine:
+            raise ValueError("observe_cosine must not exceed corroborated_cosine")
+        return thresholds
+
+    def cache_policy_version(self, semantic_snapshot_id: str | None) -> str:
+        """Request-local cache namespace; never clear shared caches on an update."""
+        import hashlib
+
+        runtime = self._engine.semantic_runtime if self._engine is not None else None
+        semantic = None
+        # Optional observations cannot change a send decision or invalidate
+        # proof of a previous refusal. Enforced model changes still must.
+        if runtime is not None and runtime.mode == "enforce":
+            semantic = {
+                "snapshot": semantic_snapshot_id,
+                "mode": runtime.mode,
+                "scopes": sorted(runtime.enforced_scopes),
+                "thresholds": asdict(runtime.thresholds),
+                "model_id": runtime.embedder.model_id,
+                "model_version": runtime.embedder.model_version,
+                "retrieval": [runtime.top_k_vector, runtime.top_k_lexical,
+                              runtime.max_verify_candidates],
+            }
+        content_index = self._engine.content_index if self._engine is not None else None
+        value = {
+            "version": self._policy_version,
+            "decision_policy": POLICY_VERSION,
+            "gate_mode": self.config.mode,
+            "enforced_categories": sorted(self.config.enforced_categories),
+            "advisory_rule_ids": sorted(self.config.advisory_rule_ids),
+            "redact_on_block": self.config.redact_on_block,
+            "allowed_hosts": sorted(self.config.egress_allowed_hosts),
+            "protected_paths": sorted(self.config.protected_paths),
+            "content_index": content_index.cache_identity if content_index is not None else None,
+            "semantic": semantic,
+        }
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                         allow_nan=False).encode("utf-8")).hexdigest()
+
+    def _build_semantic_runtime(self, archive: EncryptedRequestArchive):
+        # The basic edition needs neither a model nor optional ML imports.
+        if self.config.semantic_mode == "off":
+            return None
+        if self._injected_semantic_runtime is not None:
+            runtime = self._injected_semantic_runtime
+            if self.config.semantic_backend == "lexical" and not getattr(runtime, "lexical_only", False):
+                raise ValueError("injected semantic runtime must use the configured lexical backend")
+            if runtime.mode != self.config.semantic_mode:
+                raise ValueError("injected semantic runtime mode does not match configuration")
+            if (not isinstance(runtime.enforced_scopes, frozenset)
+                    or any(not isinstance(scope, str) or not scope.strip()
+                           for scope in runtime.enforced_scopes)):
+                raise ValueError("injected semantic runtime has invalid scopes")
+            if runtime.mode == "enforce" and not runtime.enforced_scopes:
+                raise ValueError("semantic enforce requires non-empty enforced scopes")
+            if runtime.observation_sink is None:
+                runtime.observation_sink = self._write_semantic_observation
+            return runtime
+        if self.config.semantic_index_directory is None:
+            raise ValueError("semantic_index_directory is required when semantic detection is enabled")
+        if self.config.semantic_backend != "lexical" and self.config.semantic_model_dir is None:
+            raise ValueError("semantic_model_dir must name a local model directory")
+        if not self.config.semantic_index_directory.is_dir():
+            raise ValueError("semantic_index_directory does not exist")
+        if self.config.semantic_mode == "enforce" and not self.config.semantic_enforced_scopes:
+            raise ValueError("semantic enforce requires non-empty semantic_enforced_scopes")
+        thresholds = self._semantic_thresholds()
+        analyzer = _semantic_analyzer(self.config.semantic_backend, self.config.semantic_model_dir)
+        import hashlib
+        import hmac
+        from .semantic_index import SemanticIndexStore
+        from .semantic_runtime import SemanticRuntime
+
+        subkey = hmac.new(archive.key, b"transpect.semantic-cache/1\0", hashlib.sha256).digest()
+        store = SemanticIndexStore(self.config.semantic_index_directory, hmac_key=subkey)
+        runtime = SemanticRuntime(
+            store,
+            analyzer,
+            mode=self.config.semantic_mode,
+            enforced_scopes=self.config.semantic_enforced_scopes,
+            thresholds=thresholds,
+            hmac_key=subkey,
+            observation_sink=self._write_semantic_observation,
+        )
+        runtime.warmup()
+        return runtime
+
     def _prepare(self) -> tuple[EncryptedRequestArchive, ContentDLPEngine]:
         if self._archive is None or self._engine is None:
+            import hashlib
+            import hmac
+            from .window_cache import WindowEvidenceCache
+
             archive = EncryptedRequestArchive(self.config.archive_directory)
+            window_cache = None
+            if self.config.enable_window_cache:
+                cache_key = hmac.new(
+                    archive.key, b"transpect.window-cache/1\0", hashlib.sha256
+                ).digest()
+                window_cache = WindowEvidenceCache(hmac_key=cache_key)
+
+            content_index = None
+            if self.config.content_index_file is not None:
+                from .detection import ContentIndex
+                content_index = ContentIndex.model_validate_json(
+                    self.config.content_index_file.read_text(encoding="utf-8")
+                )
+
+            semantic_runtime = self._build_semantic_runtime(archive)
+
             if self.config.registration_directory is None:
-                engine = ContentDLPEngine()
+                engine = ContentDLPEngine(
+                    content_index=content_index,
+                    window_cache=window_cache,
+                    semantic_runtime=semantic_runtime,
+                )
             else:
                 from .desktop_registration import load_desktop_registration
-                engine, self._policy_version, _ = load_desktop_registration(
+                base_engine, self._policy_version, _ = load_desktop_registration(
                     self.config.registration_directory, archive)
+                engine = ContentDLPEngine(
+                    base_engine.index,
+                    base_engine.edm_index,
+                    content_index=content_index,
+                    window_cache=window_cache,
+                    semantic_runtime=semantic_runtime,
+                )
+            if content_index is not None:
+                ci_tag = content_index.cache_identity[:12]
+                self._policy_version = f"{self._policy_version}+ci:{ci_tag}"[:127]
             self._archive, self._engine = archive, engine
         return self._archive, self._engine
 
@@ -320,19 +591,17 @@ class CodexHookGate:
                                             self.config.review_override_ttl_seconds)
         return self._overrides
 
+    def evaluate_policy(self, verdict: DLPVerdict,
+                        extra: tuple[tuple[str, str, float], ...] = ()) -> PolicyDecision:
+        """Apply the same mandatory checks and deployment filters to every route."""
+        return evaluate_policy(verdict, extra, mode=self.config.mode,
+                               enforced_categories=self.config.enforced_categories,
+                               advisory_rule_ids=self.config.advisory_rule_ids)
+
     def actionable(self, verdict: DLPVerdict,
                    extra: tuple[tuple[str, str, float], ...] = ()) -> str:
-        """Re-decide using only evidence this deployment acts on.
-
-        Advisory rules and unenforced categories stay in the audit row but do
-        not deny, so a policy change never needs a second inspection pass.
-        """
-        if verdict.reason in _UNINSPECTABLE:
-            return "BLOCK"
-        acted = tuple(item for item in tuple(verdict.evidence) + tuple(extra)
-                      if item[0] in self.config.enforced_categories
-                      and item[1] not in self.config.advisory_rule_ids)
-        return decide(max(fuse(acted).values(), default=0.0))
+        """Compatibility view of the content decision before route-specific handling."""
+        return self.evaluate_policy(verdict, extra).action
 
     def decide(self, event: object) -> GateOutcome:
         began = time.perf_counter()
@@ -357,7 +626,6 @@ class CodexHookGate:
         receipt: ArchiveReceipt | None = None
         payload = b""
         images: list[tuple[ArchiveReceipt, str]] = []
-        action = None
         verdict = None
         target = None
         override: dict = {}
@@ -370,51 +638,44 @@ class CodexHookGate:
             # The inspected bytes are durable before any send is authorized.
             receipt = archive.save("model_request", payload)
             record_id = receipt.record_id
-            verdict = engine.inspect_text(target.text)
-            action = self.actionable(verdict, tuple(target.findings))
-            if action == "ALLOW":
-                reason = "REQUIRED_CHECKS_COMPLETE"
-            else:
-                reason = "SENSITIVE_OR_AMBIGUOUS_CONTENT"
+            verdict = inspect_safely(engine.inspect_text, target.text)
+            policy = self.evaluate_policy(verdict, tuple(target.findings))
             session = event.get("session_id") if isinstance(event.get("session_id"), str) else ""
-            store = self.overrides()
+            store = (self.overrides() if policy.action != "BLOCK"
+                     and self.config.mode == "enforce" else None)
             if name == "UserPromptSubmit" and store is not None and target.approvals:
-                override = self._apply_prompt_approvals(store, target, session, action)
+                override = self._apply_prompt_approvals(store, target, session, policy.action)
                 if override.get("redeemed"):
-                    reason = "REVIEW_APPROVED_BY_USER"
-            elif name in TOOL_EVENTS and store is not None and action == "REVIEW":
+                    policy = policy.approved_review()
+            elif name in TOOL_EVENTS and store is not None and policy.action == "REVIEW":
                 code = store.redeem_tool(name, session, target.binding)
                 if code:
-                    reason = "REVIEW_APPROVED_BY_USER"
+                    policy = policy.approved_review()
                     override = {"redeemed": True}
-            if (reason == "SENSITIVE_OR_AMBIGUOUS_CONTENT" and action == "REVIEW"
-                    and store is not None and self.config.mode == "enforce"):
+            if policy.action == "REVIEW" and not policy.released and store is not None:
                 code = store.issue(name, session, target.binding)
                 hint = _override_hint(name, code, self.config.review_override_ttl_seconds)
                 override = {**override, "issued": True}
         except Exception as error:
-            reason = f"GATE_FAILED_{type(error).__name__}"
+            policy = PolicyDecision.failed(f"GATE_FAILED_{type(error).__name__}")
 
-        allowed = reason in {"REQUIRED_CHECKS_COMPLETE", "REVIEW_APPROVED_BY_USER"}
         records = ()
         if self.config.collection_file is not None and receipt is not None:
             try:
                 if name == "PostToolUse":
                     images = self._archive_images(event["tool_response"])
                 records = self._collection_records(name, event, target, payload, receipt,
-                                                   images, verdict, action, allowed, began)
+                                                   images, verdict, policy, began)
             except Exception:
                 # An item that cannot be recorded is not authorized to leave.
-                allowed, reason = False, "COLLECTION_UNAVAILABLE"
+                policy = PolicyDecision.failed("COLLECTION_UNAVAILABLE")
+                override, hint = {}, ""
         extra = {"override": override} if override else {}
         if target is not None and target.meta:
             extra.update(target.meta)
-        if not allowed and self.config.mode == "enforce":
-            return self._outcome(name, event, False, reason,
-                                 _deny_response(name, reason, hint), began,
-                                 record_id, verdict, target, extra, records)
-        return self._outcome(name, event, allowed, reason, {}, began, record_id,
-                             verdict, target, extra, records)
+        response = {} if policy.released else _deny_response(name, policy.reason, hint)
+        return self._outcome(name, event, policy.authorized, policy.reason, response, began, record_id,
+                             verdict, target, extra, records, policy=policy)
 
     def _archive_images(self, value: object) -> list[tuple[ArchiveReceipt, str]]:
         """Archive each base64 data URL as collected content, after the verdict, so
@@ -430,8 +691,8 @@ class CodexHookGate:
     def _collection_records(self, name: str, event: dict, target: InspectionTarget,
                             payload: bytes, receipt: ArchiveReceipt,
                             images: list[tuple[ArchiveReceipt, str]],
-                            verdict: DLPVerdict | None, action: str | None,
-                            allowed: bool, began: float) -> tuple[dict, ...]:
+                            verdict: DLPVerdict | None, policy: PolicyDecision,
+                            began: float) -> tuple[dict, ...]:
         """Rows for the content one enforced event archived. No I/O."""
         category, point, match = {
             "UserPromptSubmit": ("user_prompt", "before_upstream", target.binding),
@@ -440,12 +701,11 @@ class CodexHookGate:
             "PreToolUse": ("tool_call_args", "before_execution", None),
             "PostToolUse": ("tool_output", "after_execution_before_upstream", target.text),
         }[name]
-        observe = self.config.mode == "observe"
         common = {
             "route": "hook", "route_event": name, "protocol": "hook", "collection": "content",
-            "decision_point": point, "actionable": action,
-            "route_decision": "observe_allow" if observe else "allow" if allowed else "deny",
-            "released_by_route": observe or allowed, "correlation": col.hook_correlation(event),
+            "decision_point": point, "actionable": policy.action,
+            "route_decision": policy.route_decision, "released_by_route": policy.released,
+            "correlation": col.hook_correlation(event),
             "policy_version": self._policy_version, "gate_mode": self.config.mode,
             "elapsed_ms": (time.perf_counter() - began) * 1000,
         }
@@ -515,15 +775,15 @@ class CodexHookGate:
                  response: dict, began: float, record_id: str | None = None,
                  verdict: DLPVerdict | None = None,
                  target: InspectionTarget | None = None, extra: dict | None = None,
-                 collection: tuple[dict, ...] = ()) -> GateOutcome:
+                 collection: tuple[dict, ...] = (), *, policy: PolicyDecision | None = None) -> GateOutcome:
         findings = tuple(target.findings) if target else ()
         rule_ids = set(verdict.rule_ids) if verdict else set()
         rule_ids.update(item[1] for item in findings)
         categories = set(verdict.categories) if verdict else set()
         categories.update(item[0] for item in findings)
         scores = dict(verdict.category_scores) if verdict else {}
-        for category, score in fuse(findings).items():
-            scores[category] = round(1 - (1 - scores.get(category, 0.0)) * (1 - score), 4)
+        if findings:
+            scores = verdict.scores_for(verdict.evidence + findings) if verdict else fuse(findings)
         audit = {
             "schema": AUDIT_SCHEMA,
             "decided_at": datetime.now(timezone.utc).isoformat(),
@@ -535,7 +795,8 @@ class CodexHookGate:
             "reason": reason,
             "policy_version": self._policy_version,
             "dlp_decision": verdict.decision if verdict else None,
-            "actionable_decision": self.actionable(verdict, findings) if verdict else None,
+            "actionable_decision": policy.action if policy else None,
+            **(policy.audit() if policy else {}),
             "matched_rule_ids": sorted(rule_ids),
             "categories": sorted(categories),
             "category_scores": scores,
@@ -697,15 +958,16 @@ def run_event(event: dict | None, name: str | None, config_path: str | None,
                 raise ValueError(f"set {CONFIG_ENV} or pass the configuration path")
             gate = CodexHookGate(GateConfig.load(Path(config_path)))
         outcome = gate.decide(event)
-        enforcing = outcome.event in ENFORCED_EVENTS and gate.config.mode == "enforce"
+        enforceable = outcome.event in ENFORCED_EVENTS
         try:
             # Collected before audited: an item without a record is not released.
             gate.append_collection(outcome.collection)
         except Exception as error:
             outcome.audit["collection_error"] = type(error).__name__
-            if enforcing and not outcome.response:
-                outcome.audit.update(allowed=False, enforced=True,
-                                     reason="COLLECTION_UNAVAILABLE")
+            if enforceable:
+                failure = PolicyDecision.failed("COLLECTION_UNAVAILABLE")
+                outcome.audit.update(allowed=False, enforced=True, actionable_decision=failure.action,
+                                     reason=failure.reason, **failure.audit())
                 try:
                     gate.append_audit(outcome.audit)
                 except Exception:
@@ -715,7 +977,7 @@ def run_event(event: dict | None, name: str | None, config_path: str | None,
             gate.append_audit(outcome.audit)
         except Exception:
             # An unwritable audit log must not silently authorize a send.
-            if enforcing:
+            if enforceable:
                 try:  # the collection rows already said allow
                     gate.append_collection(tuple(col.supersede(outcome.collection,
                                                                "AUDIT_UNAVAILABLE")))

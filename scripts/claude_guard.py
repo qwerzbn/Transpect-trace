@@ -14,7 +14,7 @@ import time
 from _build_support import ROOT
 
 sys.path.insert(0, str(ROOT / "src"))
-from transpect_trace.guard import claude_service as svc  # noqa: E402
+from transpect_trace.guard import claude_service as svc, hub  # noqa: E402
 
 
 TASK_NAME = "TranspectTrace Claude Guard"
@@ -32,13 +32,7 @@ def _log(message: str, *, background: bool) -> None:
 
 
 def _running() -> bool:
-    kernel = svc.common._kernel()
-    kernel.OpenMutexW.argtypes = [w.DWORD, w.BOOL, w.LPCWSTR]
-    kernel.OpenMutexW.restype = w.HANDLE
-    handle = kernel.OpenMutexW(0x100000, False, svc.SUPERVISOR_MUTEX)
-    if handle:
-        kernel.CloseHandle(handle)
-    return bool(handle)
+    return hub.mutex_running(svc.SUPERVISOR_MUTEX)
 
 
 def _stop_egress() -> bool:
@@ -55,6 +49,9 @@ def _stop_egress() -> bool:
 
 
 def start(background: bool) -> int:
+    if not hub.service_enabled("claude"):
+        _log("Claude 防护已手动关闭，未启动。", background=background)
+        return 2
     supervisor = svc.ClaudeSupervisor(log=lambda message: _log(message, background=background))
     done = threading.Event()
 
@@ -101,29 +98,23 @@ def stop() -> int:
 
 
 def status() -> int:
-    state = svc.read_claude_state()
-    running = _running()
-    if not state:
-        print("Claude 驻守服务未运行过")
-        return 1
-    print(f"Claude 防护：{'运行中' if running else '未运行'}；当前版本：{state['target_version']}")
-    if state.get("adapted_versions"):
-        print(f"已自动适配版本：{', '.join(state['adapted_versions'])}")
-    if state.get("adapting"):
-        print(f"正在后台适配：{', '.join(state['adapting'])}")
-    overall = state["overall"] if running or state["overall"] == "FAILED_CLOSED" else "STOPPED"
-    print(f"当前状态：{overall}")
-    print(f"模型路径验收：{state['coverage']['reason']}")
-    print(f"虚拟机出口：{state['egress']['reason']}")
-    print(f"记录目录：{state['run_dir']}")
-    live = [row for row in state["processes"] if row["state"] != "EXITED"]
-    if not live:
-        print("当前未发现 Claude 进程")
-    for row in live:
-        label = row["state"] if running else "STALE_" + row["state"]
-        print(f"  PID {row['pid']}: {label}；请求 {row['requests']}，"
-              f"放行 {row['allowed']}，拒绝 {row['denied']}；{row['detail']}")
-    return 0 if running else 1
+    state = hub.read_json(svc.RESIDENT_STATE_DIR / "state.json")
+    service = hub.service_snapshot("claude", state, running=_running(),
+                                   enabled=hub.service_enabled("claude"))
+    print(f"Claude 防护  {service['status']}  当前版本 {state.get('target_version', 'unknown')}")
+    for key, title in (("coverage", "模型路径"), ("dual_layer", "进程内双层检查"), ("egress", "工具出口")):
+        print(f"{title}  {service[key]['reason']}")
+    if service["run_dir"]:
+        print(f"记录目录  {service['run_dir']}")
+    if service["status"] not in ("DISABLED", "STALE", "OFFLINE", "STOPPING"):
+        if state.get("adapted_versions"):
+            print(f"已验收的自动适配版本  {', '.join(state['adapted_versions'])}")
+        if state.get("adapting"):
+            print(f"正在后台适配  {', '.join(state['adapting'])}")
+    for row in service["processes"]:
+        print(f"  PID {row['pid']}  {row['state']}  请求 {row['requests']}，"
+              f"放行 {row['allowed']}，拒绝 {row['denied']}  {row['detail']}")
+    return 0 if service["running"] and service["enabled"] else 1
 
 
 def watch() -> int:
@@ -132,31 +123,17 @@ def watch() -> int:
     previous = None
     try:
         while True:
-            state = svc.read_claude_state()
-            running = _running()
-            if state is None:
-                current = (running, None)
-                summary = "守护器状态文件尚未建立"
-            else:
-                processes = tuple(
-                    (row["pid"], row["state"], row["requests"],
-                     row["allowed"], row["denied"])
-                    for row in state.get("processes", ())
-                    if row.get("state") != "EXITED"
-                )
-                current = (running, state.get("overall"), processes,
-                           state.get("coverage", {}).get("reason"),
-                           state.get("egress", {}).get("reason"))
-                summary = (f"守护器={'运行' if running else '未运行'} "
-                           f"状态={state.get('overall', 'UNKNOWN')} "
-                           f"模型={state.get('coverage', {}).get('reason', 'UNKNOWN')} "
-                           f"出口={state.get('egress', {}).get('reason', 'UNKNOWN')}")
+            state = hub.current_service("claude")
+            processes = tuple((row["pid"], row["state"], row["requests"], row["allowed"], row["denied"])
+                              for row in state["processes"])
+            current = (state["status"], processes, state["coverage"], state["dual_layer"], state["egress"])
             if current != previous:
-                print(f"{datetime.now():%H:%M:%S} {summary}", flush=True)
-                if state is not None:
-                    for pid, process_state, requests, allowed, denied in processes:
-                        print(f"  PID {pid}: {process_state}；请求 {requests}，"
-                              f"放行 {allowed}，拒绝 {denied}", flush=True)
+                print(f"{datetime.now():%H:%M:%S} 状态={state['status']} "
+                      f"模型={state['coverage']['reason']} 双层={state['dual_layer']['reason']} "
+                      f"出口={state['egress']['reason']}", flush=True)
+                for pid, process_state, requests, allowed, denied in processes:
+                    print(f"  PID {pid}  {process_state}  请求 {requests}，"
+                          f"放行 {allowed}，拒绝 {denied}", flush=True)
                 previous = current
             time.sleep(1)
     except KeyboardInterrupt:
@@ -189,7 +166,8 @@ def adapt(exe: Path | None = None, *, force: bool = False,
         log=lambda message: _log(message, background=False),
     )
     if result.success:
-        print(f"PASS: {result.version} ({result.binary_sha256[:12]}…) -> {result.rva} "
+        scope = "双层检查" if svc._dual_verified(result.pin) else "仅模型路径，有限防护"
+        print(f"PASS ({scope}) {result.version} ({result.binary_sha256[:12]}…) -> {result.rva} "
               f"[{result.tier}/{result.method}] pin={result.pin_path}")
         return 0
     print(f"FAIL: {result.version} ({result.binary_sha256[:12]}…): {result.error}",
@@ -198,16 +176,12 @@ def adapt(exe: Path | None = None, *, force: bool = False,
 
 
 def install() -> int:
-    try:
-        pin = svc.load_pin()
-        model_ready = svc.accepted_pin_valid(pin)
-        egress_ready, egress_reason = svc._egress_health()
-    except (OSError, ValueError, RuntimeError) as error:
-        print(f"拒绝安装未验收的常驻防护：{error}", file=sys.stderr)
+    if not hub.service_enabled("claude"):
+        print("Claude 防护已手动关闭，未安装登录自启。", file=sys.stderr)
         return 2
-    if not model_ready or not egress_ready:
-        print("拒绝安装日常自启：模型路径或工具出口尚未完整验收"
-              f"（model={model_ready}, egress={egress_reason}）", file=sys.stderr)
+    service = hub.current_service("claude")
+    if service["status"] != "PROTECTED" or not hub.service_enabled("claude"):
+        print(f"Claude 当前为 {service['status']}，未通过完整验收，未安装登录自启。", file=sys.stderr)
         return 2
     pythonw = Path(sys.executable).with_name("pythonw.exe")
     command = f'"{pythonw}" "{Path(__file__).resolve()}" start --background'

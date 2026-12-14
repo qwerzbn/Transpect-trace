@@ -97,3 +97,77 @@ def register(file:Path=typer.Option(...,exists=True,dir_okay=False),registration
     index=ContentIndex.register(version,[(registration_id,file.read_text(encoding='utf-8'),level,['registered_text'])])
     output.parent.mkdir(parents=True,exist_ok=True);output.write_text(index.model_dump_json(indent=2)+'\n',encoding='utf-8')
     typer.echo(str(output.resolve()))
+
+
+semantic_app = typer.Typer(no_args_is_help=True, help='Manage explicit local semantic index snapshots.')
+app.add_typer(semantic_app, name='semantic-index')
+
+
+def _cli_embedder(backend: str, model_dir: Path | None, model_id: str | None):
+    from .codex_hook_gate import _semantic_analyzer
+
+    try:
+        return _semantic_analyzer(backend, model_dir, model_id)
+    except ValueError as error:
+        message = str(error).replace("semantic_backend", "--backend")
+        raise typer.BadParameter(message.replace("semantic_model_", "--model-")) from error
+
+
+@semantic_app.command('build')
+def semantic_build(
+    registry_dir: Path = typer.Option(..., exists=True, file_okay=False),
+    index_dir: Path = typer.Option(...),
+    model_dir: Path | None = typer.Option(None, exists=True, file_okay=False),
+    model_id: str | None = typer.Option(None, help='ONNX model ID. Defaults to BAAI/bge-small-zh-v1.5.'),
+    backend: str = typer.Option('onnxruntime', help='Use lexical without a model, or select onnxruntime, openvino or sentence_transformers.'),
+    chunk_tokens: int = typer.Option(256, min=32, max=512),
+    overlap_tokens: int = typer.Option(64, min=0, max=256),
+):
+    """Build or update an atomic SQLite semantic snapshot from an explicit registry."""
+    from .semantic_index import SemanticIndexStore
+
+    try:
+        embedder = _cli_embedder(backend, model_dir, model_id)
+        store = SemanticIndexStore(index_dir)
+        pointer = store.read_current_pointer()
+        prev_id = pointer['snapshot_id'] if pointer else None
+        meta = store.build_from_registry(
+            registry_dir, embedder, chunk_tokens=chunk_tokens,
+            overlap_tokens=overlap_tokens, previous_snapshot_id=prev_id,
+        )
+    except (OSError, ValueError, RuntimeError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1)
+    typer.echo(json.dumps(meta.__dict__, indent=2))
+
+
+@semantic_app.command('remove')
+def semantic_remove(
+    index_dir: Path = typer.Option(..., exists=True, file_okay=False),
+    doc_id: list[str] = typer.Option(...),
+):
+    """Publish a new snapshot with the specified document IDs removed."""
+    from .semantic_index import SemanticIndexStore
+
+    try:
+        meta = SemanticIndexStore(index_dir).remove_documents(doc_id)
+    except (OSError, ValueError, RuntimeError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1)
+    typer.echo(json.dumps(meta.__dict__, indent=2))
+
+
+@semantic_app.command('verify')
+def semantic_verify(
+    index_dir: Path = typer.Option(..., exists=True, file_okay=False),
+    snapshot_id: str | None = typer.Option(None),
+):
+    """Verify SQLite semantic snapshot integrity, SHA-256, dimensions, and FTS5 rows."""
+    from .semantic_index import SemanticIndexStore
+
+    try:
+        meta = SemanticIndexStore(index_dir).verify_snapshot(snapshot_id)
+    except (OSError, ValueError, RuntimeError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1)
+    typer.echo(json.dumps(meta.__dict__, indent=2))

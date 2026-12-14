@@ -28,6 +28,14 @@ tui = ["pywinpty==3.0.5; sys_platform == 'win32'"]
 python-protect = [
     "httpx==0.28.1",
 ]
+semantic = [
+    "numpy>=1.26,<3",
+    "onnxruntime>=1.19,<2",
+    "tokenizers>=0.20,<1",
+]
+semantic-st = [
+    "sentence-transformers>=3,<5",
+]
 [dependency-groups]
 dev = ["h2>=4.3,<5", "jsonschema>=4.23,<5", "pytest>=8,<9", "pytest-cov>=5,<7"]
 

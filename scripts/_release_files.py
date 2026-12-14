@@ -18,9 +18,7 @@ class ReleaseInventory:
     non_regular_entries: frozenset[str]
 
     @classmethod
-    def read(cls, root: Path) -> ReleaseInventory:
-        manifest = json.loads((root / "release-files.json").read_text(encoding="utf-8"))
-        fixtures = manifest.get("binary_fixtures", {})
+    def read(cls, root: Path, *, staged_manifest: bool = False) -> ReleaseInventory:
         staged = subprocess.check_output(["git", "-C", str(root), "ls-files", "--stage", "-z"])
         blobs = {}
         non_regular = set()
@@ -34,8 +32,33 @@ class ReleaseInventory:
                 if mode not in (b"100644", b"100755"):
                     non_regular.add(name)
                 blobs[name] = oid.decode("ascii")
-        return cls(frozenset(manifest["files"]).union(fixtures), fixtures, blobs,
-                   frozenset(non_regular))
+        # Never authorize a staged file using an uncommitted change to the
+        # allowlist. Developer layout checks can still use the working copy.
+        name = "release-files.json"
+        if staged_manifest:
+            if name not in blobs or name in non_regular:
+                raise ValueError("missing or non-regular staged release manifest")
+            with staged_reader(root) as read:
+                _, data = read(blobs[name], 1024 * 1024)
+            if data is None:
+                raise ValueError("oversized staged release manifest")
+        else:
+            path = root / name
+            if not path.is_file() or path.is_symlink():
+                raise ValueError("missing or non-regular release manifest")
+            data = path.read_bytes()
+        manifest = json.loads(data.decode("utf-8"))
+        files = manifest["files"]
+        fixtures = manifest.get("binary_fixtures", {})
+        if (not isinstance(files, list) or not isinstance(fixtures, dict)
+                or name not in files
+                or any(not isinstance(item, str) or not item or "\\" in item
+                       or ":" in item or item != Path(item).as_posix()
+                       or Path(item).is_absolute() or ".." in Path(item).parts
+                       for item in [*files, *fixtures])
+                or len({item.casefold() for item in [*files, *fixtures]}) != len(files) + len(fixtures)):
+            raise ValueError("invalid or duplicate release paths")
+        return cls(frozenset(files).union(fixtures), fixtures, blobs, frozenset(non_regular))
 
 
 @contextmanager

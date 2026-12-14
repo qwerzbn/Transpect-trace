@@ -51,7 +51,7 @@ def main() -> int:
         print(json.dumps({"result": "FAIL", "case": "undersized",
                           "exit": negative.returncode}))
         return 1
-    print(json.dumps({"result": "PASS", "decision": "allow",
+    print(json.dumps({"case": "gzip_exact", "result": "PASS", "decision": "allow",
                       "upstream_app_bytes": 0, "cases": len(checks) + 1}))
     return 0
 
