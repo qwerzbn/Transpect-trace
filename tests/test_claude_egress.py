@@ -184,6 +184,10 @@ def test_local_proxy_keeps_denied_and_oversize_bodies_off_origin(tmp_path):
     received: list[bytes] = []
 
     class Origin(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(204)
+            self.end_headers()
+
         def do_POST(self):
             received.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
             self.send_response(200)
@@ -203,35 +207,42 @@ def test_local_proxy_keeps_denied_and_oversize_bodies_off_origin(tmp_path):
     process = subprocess.Popen([
         str(executable), "--mode", f"regular@127.0.0.1:{port}",
         "--mode", f"regular@[::1]:{port}", "--set", "flow_detail=0",
-        "--set", "body_size_limit=1m", "-s",
+        "--set", f"confdir={tmp_path / 'mitm'}", "--set", "body_size_limit=1m", "-s",
         str(root / "scripts/claude_tool_proxy_addon.py")],
         cwd=root, env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
+        def send(body: bytes | None = None, *, timeout: float = 10) -> int:
+            client = HTTPConnection("127.0.0.1", port, timeout=timeout)
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                    break
-            except OSError:
-                time.sleep(0.1)
-        else:
-            pytest.fail("local proxy did not start")
-        def send(body: bytes) -> int | None:
-            client = HTTPConnection("127.0.0.1", port, timeout=5)
-            try:
-                client.request("POST", f"http://127.0.0.1:{origin.server_port}/upload",
+                client.request("HEAD" if body is None else "POST",
+                               f"http://127.0.0.1:{origin.server_port}/upload",
                                body=body, headers={"Content-Type": "text/plain"})
                 response = client.getresponse()
                 response.read()
                 return response.status
-            except OSError:
-                return None
             finally:
                 client.close()
+
+        # A listening socket does not prove the addon and the origin can
+        # complete a request. Retry only the bodyless readiness check.
+        deadline = time.monotonic() + 30
+        while True:
+            assert process.poll() is None, f"test proxy exited with {process.returncode}"
+            try:
+                assert send(timeout=3) == 204
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
+        assert (tmp_path / "proxy" / "audit.jsonl").is_file()
         assert send(b"ordinary demo data") == 200
         assert send(TOKEN) == 400
-        send(b"x" * (1024 * 1024 + 1))
-        time.sleep(0.2)
+        try:
+            assert send(b"x" * (1024 * 1024 + 1)) >= 400
+        except ConnectionError:
+            pass  # An oversized upload can be closed during the write.
+        assert send() == 204
         assert received == [b"ordinary demo data"]
     finally:
         process.terminate()
