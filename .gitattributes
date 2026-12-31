@@ -18,6 +18,7 @@ native/guard/guard.c                             text eol=crlf
 
 # Shell scripts must keep LF to run under bash.
 *.sh text eol=lf
+web/** text eol=lf
 
 # The Codex session probes also record raw file hashes on Windows.
 src/transpect_trace/protect/codex_hook_gate.py       text eol=lf

@@ -24,10 +24,11 @@ from ..protect.claude_policy import create_claude_engine as _engine
 from . import desktop_service as common
 from . import hub
 from .claude_adapt import capability_for_hooks, read_report, required_cases, verified_rows
-from .policy_sources import policy_sources
+from .policy_sources import LOCAL_HOOK_BOUNDARY, policy_sources
 
 
 ROOT = Path(__file__).resolve().parents[3]
+ARTIFACTS_DIR = ROOT / "artifacts"
 PIN_FILE = ROOT / "deploy" / "claude-guard-lab" / "2.1.317.json"
 SOURCE = ROOT / "native" / "guard" / "claude_guard.c"
 STATE_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "TranspectTrace" / "claude-guard-lab"
@@ -348,7 +349,7 @@ def _defines(pin: dict) -> list[str]:
 def _sources(root: Path) -> list[Path]:
     native = root / "native" / "guard"
     third = native / "third_party"
-    return [native / "claude_guard.c", *sorted(path for path in third.rglob("*")
+    return [native / "claude_guard.c", native / "upload_wait.h", *sorted(path for path in third.rglob("*")
             if path.is_file() and path.suffix in (".c", ".h"))]
 
 
@@ -554,15 +555,6 @@ def _model_path_accepted(pin: dict | None = None, *,
         return False, "无法核对当前 pin 的验收印章"
 
 
-def _egress_health() -> tuple[bool, str]:
-    try:
-        from .claude_egress import check_egress_health
-        health = check_egress_health()
-        return bool(health.ready), str(health.reason)
-    except (ImportError, OSError, RuntimeError, ValueError) as error:
-        return False, f"tool egress boundary unavailable: {type(error).__name__}: {error}"
-
-
 def _same_path(left: str | Path, right: str | Path) -> bool:
     return ntpath.normcase(ntpath.normpath(str(left))) == ntpath.normcase(ntpath.normpath(str(right)))
 
@@ -624,13 +616,9 @@ class ClaudeController(threading.Thread):
         self.log(f"[Claude {status.pid}] {what} {request.protocol} {size:.0f} KB "
                  f"{elapsed_ms:.0f} ms{reason}")
 
-    def _tool(self, row: dict):
-        status = self.status
-        allowed = row["decision"] == "allow"
-        status.tools_allowed += allowed
-        status.tools_denied += not allowed
-        if not allowed:
-            self.log(f"[Claude {status.pid}] 拒绝工具进程：{row['reason']}")
+    def _tool(self, row: dict) -> None:
+        if not common.record_tool_decision(self.status, row):
+            self.log(f"[Claude {self.status.pid}] 拒绝工具进程：{row['reason']}")
 
     def run(self) -> None:
         from .desktop_service import Lease, _DecisionLog, _kernel, resident_guard_dlls
@@ -761,13 +749,15 @@ def _dual_verified(pin: dict | None) -> bool:
 class ClaudeSupervisor:
     """Watch the npm Claude CLI and auto-adapt unknown versions via isolated self-verification."""
 
-    def __init__(self, *, state_dir: Path = RESIDENT_STATE_DIR,
-                 pin_path: Path = PIN_FILE, poll_seconds: float = 0.25,
+    def __init__(self, *, state_dir: Path | None = None,
+                 pin_path: Path = PIN_FILE, artifacts_dir: Path | None = None,
+                 poll_seconds: float = 0.25,
                  log: Callable[[str], None] = print,
                  coverage_check: Callable[[], tuple[bool, str]] | None = None,
                  boundary_check: Callable[[], tuple[bool, str]] | None = None,
                  auto_adapt: bool | None = None):
-        self.state_dir, self.pin_path = Path(state_dir), Path(pin_path)
+        self.state_dir = Path(RESIDENT_STATE_DIR if state_dir is None else state_dir)
+        self.pin_path = Path(pin_path)
         self.local_pin_dir = self.state_dir / "pins"
         self.adapt_cache_dir = self.state_dir / "adapt-cache"
         self.poll, self.log = poll_seconds, log
@@ -780,7 +770,7 @@ class ClaudeSupervisor:
         allow_attach = os.environ.get("TTRACE_CLAUDE_ALLOW_ATTACH") == "1" or self.auto_adapt
         self.coverage_check = coverage_check or (
             self._default_coverage_check if allow_attach else _not_accepted)
-        self.boundary_check = boundary_check or _egress_health
+        self.boundary_check = boundary_check or self._default_boundary_check
         self.pin: dict | None = None
         self.target_path: Path | None = None
         self.dll: Path | None = None
@@ -791,7 +781,13 @@ class ClaudeSupervisor:
         self._installed_sha: str | None = None
         self.stop = threading.Event()
         self.started = datetime.now()
-        self.run_dir = self.state_dir / "runs" / self.started.strftime("%Y%m%d-%H%M%S")
+        run_name = self.started.strftime("%Y%m%d-%H%M%S")
+        if artifacts_dir is not None:
+            self.run_dir = Path(artifacts_dir) / "claude" / run_name
+        elif state_dir is None:
+            self.run_dir = ARTIFACTS_DIR / "claude" / run_name
+        else:
+            self.run_dir = self.state_dir / "runs" / run_name
         self.processes: dict[tuple[int, int], ClaudeProcessStatus] = {}
         self.controllers: dict[tuple[int, int], ClaudeController] = {}
         self.hashes = common.ImageHashCache()
@@ -803,6 +799,9 @@ class ClaudeSupervisor:
         self._adapt_lock = threading.RLock()
         self._adapting: dict[str, threading.Thread] = {}
         self._adapt_failed: dict[str, tuple[float, str]] = {}
+
+    def _default_boundary_check(self) -> tuple[bool, str]:
+        return LOCAL_HOOK_BOUNDARY
 
     def _default_coverage_check(self) -> tuple[bool, str]:
         with self._adapt_lock:
@@ -825,7 +824,7 @@ class ClaudeSupervisor:
         self.target_path = installed_claude()
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.local_pin_dir.mkdir(parents=True, exist_ok=True)
-        self.engine = _engine(self.run_dir)
+        self.engine = _engine(self.run_dir, plaintext_archive=True)
         self.dll = None
         self._watch_installed()
 
@@ -1102,10 +1101,17 @@ class ClaudeSupervisor:
             self._run_enabled(active)
 
     def _run_enabled(self, active: Callable[[], bool]) -> None:
+        from ..protect.claude_precheck import start_file_prechecks
+
         state_file = self.state_dir / "state.json"
         orderly = False
+        prechecks = None
         try:
             self._prepare()
+            if self.stop.is_set() or not active():
+                orderly = True
+                return
+            prechecks = start_file_prechecks(self.engine)
             self.log(f"Claude 防护正在监视 npm CLI（支持自动适配）；记录目录：{self.run_dir}")
             last_write = last_health = last_watch = 0.0
             while not self.stop.is_set() and active():
@@ -1138,6 +1144,8 @@ class ClaudeSupervisor:
             self.stop.set()
             orderly = True
         finally:
+            if prechecks is not None:
+                prechecks.close()
             for controller in self.controllers.values():
                 controller.controlled_stop = controller.controlled_stop and orderly
                 controller.stop_requested.set()

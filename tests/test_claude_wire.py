@@ -173,7 +173,7 @@ def test_enforce_mode_denies_secret_and_uninspected_image(tmp_path):
     from transpect_trace.protect.codex_hook_gate import GateConfig
     from transpect_trace.protect.native_collection import NativeCollectionEngine
     from install_codex_hook_gate import write_gate_config
-    from probe_codex_hook_coverage import FAKE_KEY
+    FAKE_KEY = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
 
     config = GateConfig.load(write_gate_config(tmp_path, "enforce", None))
     engine = NativeCollectionEngine(config, collection_file=tmp_path / "collection.jsonl")

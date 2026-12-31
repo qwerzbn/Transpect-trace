@@ -35,19 +35,6 @@ def _running() -> bool:
     return hub.mutex_running(svc.SUPERVISOR_MUTEX)
 
 
-def _stop_egress() -> bool:
-    """Controlled stop removes VM network rules; never claim success if it fails."""
-    try:
-        from transpect_trace.guard.claude_egress import stop_egress
-        stop_egress()
-        return True
-    except ImportError:
-        print("NETWORK_RULES_UNKNOWN: Claude VM 出口组件尚未安装，无法核对网络规则", file=sys.stderr)
-    except Exception as error:
-        print(f"NETWORK_RULES_REMAIN: {type(error).__name__}: {error}", file=sys.stderr)
-    return False
-
-
 def start(background: bool) -> int:
     if not hub.service_enabled("claude"):
         _log("Claude 防护已手动关闭，未启动。", background=background)
@@ -78,7 +65,8 @@ def start(background: bool) -> int:
     if not final or final.get("overall") != "STOPPED":
         print("Claude 主动停止未完成；网络规则保持生效", file=sys.stderr)
         return 2
-    return 0 if _stop_egress() else 2
+    # The VM controller owns SID-wide rules shared with other clients.
+    return 0
 
 
 def stop() -> int:
@@ -93,8 +81,8 @@ def stop() -> int:
     if _running() or not final or final.get("overall") != "STOPPED":
         print("Claude 防护未确认主动停止；网络规则保持生效", file=sys.stderr)
         return 2
-    print("Claude Native 防护已主动停止")
-    return 0 if _stop_egress() else 2
+    print("Claude Native 防护已主动停止，账号级网络规则保持原状")
+    return 0
 
 
 def status() -> int:
@@ -201,7 +189,7 @@ def install() -> int:
 
 
 def uninstall() -> int:
-    stopped = stop() if _running() else (0 if _stop_egress() else 2)
+    stopped = stop() if _running() else 0
     result = subprocess.run(["schtasks", "/Delete", "/F", "/TN", TASK_NAME],
                             capture_output=True)
     print("已取消 Claude 登录自启" if result.returncode == 0 else "未设置 Claude 登录自启")

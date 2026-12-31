@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from transpect_trace.guard.claude_model_proxy import ClaudeModelProxyPolicy
 from transpect_trace.protect import codex_hook_gate as hook
 from transpect_trace.protect.collection import IMAGE_GAP
 from transpect_trace.protect.content_dlp import DLPVerdict
@@ -34,11 +33,11 @@ _EVENT = {"hook_event_name": "UserPromptSubmit", "session_id": "isolated",
 
 @pytest.mark.parametrize("mode,verdict,action,route,retryable,history", [
     ("enforce", _CLEAN, "ALLOW", "allow", False, False),
-    ("enforce", _REVIEW, "REVIEW", "deny", False, False),
+    ("enforce", _REVIEW, "BLOCK", "deny", False, False),
     ("enforce", _BLOCK, "BLOCK", "deny", False, True),
     ("observe", _CLEAN, "ALLOW", "observe_allow", False, False),
     ("observe", _BLOCK, "BLOCK", "observe_allow", False, False),
-    ("observe", _REVIEW, "REVIEW", "observe_allow", False, False),
+    ("observe", _REVIEW, "BLOCK", "observe_allow", False, False),
     ("enforce", DLPVerdict.failed(), "BLOCK", "deny", True, False),
     ("observe", DLPVerdict.failed(timed_out=True), "BLOCK", "deny", True, False),
     ("enforce", DLPVerdict("BLOCK", "FILE_UNINSPECTABLE"), "BLOCK", "deny", False, False),
@@ -55,20 +54,19 @@ def test_content_classification_and_send_action_are_distinct(
     assert result.audit()["content_conclusion"] == ("UNKNOWN" if verdict.inspection_failure else action)
     if result.inspection_failure:
         assert result.reason == verdict.inspection_failure
-    elif result.action == "REVIEW":
+    elif result.action == "BLOCK":
         assert result.reason == "SENSITIVE_OR_AMBIGUOUS_CONTENT"
 
 
-def test_review_requires_verified_approval_and_does_not_authorize_other_cases(tmp_path):
+def test_legacy_verdict_is_not_approvable_or_eligible_for_history_rewrite(tmp_path):
     gate = _gate(tmp_path)
-    review = gate.evaluate_policy(_REVIEW)
-    approved = review.approved_review()
-    assert not review.released
-    assert approved.action == "REVIEW" and approved.released and approved.authorized
-    assert approved.reason == "REVIEW_APPROVED_BY_USER" and not approved.history_eligible
+    blocked = gate.evaluate_policy(_REVIEW)
+    assert blocked.action == "BLOCK" and not blocked.released and not blocked.authorized
+    assert blocked.acted_rule_ids == ("PHONE",) and not blocked.history_eligible
+    assert not hasattr(blocked, "approved_review")
     for verdict in (_BLOCK, DLPVerdict.failed(), DLPVerdict.failed(timed_out=True)):
         denied = gate.evaluate_policy(verdict)
-        assert not denied.approved_review().released
+        assert not denied.authorized
     assert route_decision("ALLOW", mode="observe", failed=True) == ("deny", False)
     assert route_decision("BLOCK", mode="enforce", capture_only=True) == ("not_enforceable", None)
     assert route_decision("unknown", mode="observe") == ("deny", False)
@@ -85,7 +83,17 @@ def test_image_exception_is_explicit_and_cannot_cancel_a_stronger_match(tmp_path
                    advisory_rule_ids=frozenset()).evaluate_policy(_CLEAN, (IMAGE_GAP,))
     assert strict.inspection_failure == "REQUIRED_CONTENT_UNINSPECTED"
     assert not strict.released and not strict.history_eligible
-    assert not strict.approved_review().released
+    assert not strict.authorized
+
+
+@pytest.mark.parametrize("weight,action,history", [
+    (.499, "ALLOW", False), (.50, "BLOCK", False), (.79, "BLOCK", False), (.80, "BLOCK", True),
+])
+def test_block_threshold_is_separate_from_history_authority(tmp_path, weight, action, history):
+    result = _gate(tmp_path).evaluate_policy(_CLEAN, (("PII", "PHONE", weight),))
+    assert result.action == action
+    assert result.history_eligible == history
+    assert result.acted_rule_ids == (() if action == "ALLOW" else ("PHONE",))
 
 
 @pytest.mark.parametrize("extra", [
@@ -111,17 +119,18 @@ def test_malformed_evidence_does_not_authorize_a_send(tmp_path, bad):
     assert not denied.history_eligible
 
 
-def test_proxy_uses_effective_matching_rules_and_never_forwards_review(tmp_path):
+def test_hook_applies_only_effective_rules_when_advisory_evidence_is_stronger(tmp_path):
     gate = _gate(tmp_path)
-    policy = SimpleNamespace(engine=SimpleNamespace(gate=gate))
     verdict = _verdict(("SECRET", "ENTROPY_TOKEN", .95), ("PII", "PHONE", .65))
-    detector = SimpleNamespace(inspect_text=lambda _: verdict)
-    assert ClaudeModelProxyPolicy._blocking_rules(policy, detector, "synthetic") == ("PHONE",)
-    detector.inspect_text = lambda _: _verdict(("SECRET", "ENTROPY_TOKEN", .95))
-    assert ClaudeModelProxyPolicy._blocking_rules(policy, detector, "synthetic") == ()
+    denied = gate.evaluate_policy(verdict)
+    assert denied.acted_rule_ids == ("PHONE",)
+    assert denied.actual_action == "BLOCK" and not denied.released and not denied.history_eligible
+    advisory = gate.evaluate_policy(_verdict(("SECRET", "ENTROPY_TOKEN", .95)))
+    assert advisory.acted_rule_ids == ()
+    assert advisory.actual_action == "ALLOW" and advisory.released
 
 
-@pytest.mark.parametrize("verdict", [_BLOCK, _REVIEW, _CLEAN, DLPVerdict.failed()])
+@pytest.mark.parametrize("verdict", [_BLOCK, _REVIEW, _CLEAN, DLPVerdict.failed(), DLPVerdict.failed(timed_out=True)])
 def test_hook_reuses_one_policy_result_for_response_and_audit(tmp_path, monkeypatch, verdict):
     gate = _gate(tmp_path)
     receipt = SimpleNamespace(record_id="synthetic")
@@ -141,6 +150,10 @@ def test_hook_reuses_one_policy_result_for_response_and_audit(tmp_path, monkeypa
     assert result.allowed == calls[0].authorized and bool(result.response) != calls[0].released
     assert result.audit["route_decision"] == calls[0].route_decision
     assert result.audit["content_conclusion"] == calls[0].audit()["content_conclusion"]
+    expected = ("TIMEOUT" if verdict.timed_out else "REJECT" if verdict.inspection_failure else verdict.decision)
+    assert result.audit["actual_action"] == expected
+    assert result.audit["dlp_decision"] in ("BLOCK", "ALLOW")
+    assert result.audit["actionable_decision"] in ("BLOCK", "ALLOW")
     assert _EVENT["prompt"] not in json.dumps(result.audit)
 
 

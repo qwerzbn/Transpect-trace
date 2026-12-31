@@ -312,7 +312,9 @@ def iter_quantities(text: str, *, lexical: bool = False) -> Iterator[Quantity]:
         final = (_LEX_UNITS if lexical else _UNITS).get(term)
         # 分 can be a score or clock reading. 角 can be part of 三角形.
         # Require currency context or a second, smaller money unit.
-        if not suffix and (minor := _MINOR.match(source, stop)):
+        # In 百分之九分成, 分 belongs to the metric, not a currency suffix.
+        if not suffix and (minor := _MINOR.match(source, stop)) and not (
+                lexical and initial and initial[0] == "%" and source.startswith("分成", minor.start(1))):
             part = _NEXT.match(source, minor.end())
             if (not prefix and not minor[2] and not _PRICE.search(left)
                     and not (minor[1] in "角毛" and part and part["u"] == "分")):

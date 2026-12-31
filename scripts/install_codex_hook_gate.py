@@ -36,7 +36,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from transpect_trace.protect.codex_hook_gate import (  # noqa: E402
     CONFIG_ENV, CONFIG_SCHEMA, ENFORCED_EVENTS, MODES, OBSERVED_EVENTS,
 )
-from transpect_trace.protect.codex_gate_service import PIPE_PREFIX  # noqa: E402
+PIPE_PREFIX = r"\\.\pipe\ttrace-codex-gate-"
 
 GATE_MARKER = "transpect-codex-dlp-gate"
 # Only events the gate answers. `PreModelRequest` is observe-only in this
@@ -101,7 +101,7 @@ def write_gate_config(directory: Path, mode: str, registration: Path | None,
     if advisory_rule_ids is not None:
         config["advisory_rule_ids"] = sorted(set(advisory_rule_ids))
     if review_override_ttl_seconds is not None:
-        config["review_override_ttl_seconds"] = review_override_ttl_seconds
+        config["review_override_ttl_seconds"] = 0
     if egress_allowed_hosts is not None:
         config["egress_allowed_hosts"] = sorted(set(egress_allowed_hosts))
     # Editing any of these switches the gate off for later turns, so an agent
@@ -275,79 +275,47 @@ def default_managed_directory() -> Path:
     return Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "OpenAI" / "Codex"
 
 
+def write_test_hooks(directory: Path, command: str) -> Path:
+    """Write an isolated synthetic test hooks.json into a new inactive CODEX_HOME."""
+    home = (Path(directory) / "codex-home").resolve()
+    active = default_codex_home().resolve()
+    if home == active or home.is_relative_to(active) or active.is_relative_to(home):
+        raise ValueError("refuse to write test hooks into active Codex home")
+    managed = default_managed_directory().resolve()
+    if home == managed or home.is_relative_to(managed):
+        raise ValueError("refuse to write test hooks into managed Codex directory")
+    path = home / "hooks.json"
+    body = json.dumps(user_hooks_document(None, command), indent=2, ensure_ascii=False) + "\n"
+    home.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(body)
+    return path
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description="Official Codex hook CLI installation is disabled; use local native guards.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--layer", choices=("user", "managed"), default="user")
     parser.add_argument("--mode", choices=sorted(MODES), default="enforce")
-    parser.add_argument("--gate-directory", type=Path,
-                        default=ROOT / "runs" / "codex-hook-gate")
-    parser.add_argument("--registration", type=Path, default=None,
-                        help="private EDM/fingerprint registration directory")
+    parser.add_argument("--gate-directory", type=Path, default=None)
+    parser.add_argument("--registration", type=Path, default=None)
     parser.add_argument("--codex-home", type=Path, default=None)
     parser.add_argument("--managed-directory", type=Path, default=None)
-    parser.add_argument("--managed-hooks-directory", type=Path, default=None,
-                        help="administrator-owned directory holding the enforced "
-                             "hooks.json; defaults to <managed>/managed-hooks")
+    parser.add_argument("--managed-hooks-directory", type=Path, default=None)
     parser.add_argument("--python", type=Path, default=Path(sys.executable))
-    parser.add_argument("--client", choices=("python", "native"), default="python",
-                        help="native: Codex runs build/codex-gate-client/codex_gate_client.exe, "
-                             "which asks the resident service and falls back to the Python gate")
-    parser.add_argument("--register-service", action="store_true",
-                        help="register a per-user logon task that runs the resident service")
-    parser.add_argument("--review-override-ttl", type=int, default=None,
-                        help="seconds a REVIEW approval code stays valid; 0 disables")
+    parser.add_argument("--client", choices=("python", "native"), default="python")
+    parser.add_argument("--register-service", action="store_true")
     parser.add_argument("--remove", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
-
-    codex_home = (args.codex_home or default_codex_home()).resolve()
-    if args.remove:
-        if args.layer != "user":
-            raise SystemExit("remove the managed layer by deleting requirements.toml "
-                             "as an administrator")
-        result = remove_user_layer(codex_home, dry_run=args.dry_run)
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-        return
-
-    gate_directory = args.gate_directory.resolve()
-    config = write_gate_config(gate_directory, args.mode, args.registration,
-                               codex_home=codex_home,
-                               review_override_ttl_seconds=args.review_override_ttl)
-    client = None
-    if args.client == "native":
-        client = (ROOT / "build" / "codex-gate-client" / "codex_gate_client.exe")
-        if not client.is_file():
-            raise SystemExit("build the client first: "
-                             "uv run --no-sync python scripts/build_codex_gate_client.py")
-        client = client.resolve()
-    command = build_command(args.python.resolve(strict=True),
-                            (ROOT / "scripts" / "codex_hook_gate.py").resolve(strict=True),
-                            config, client)
-    if args.layer == "user":
-        result = install_user_layer(codex_home, command, dry_run=args.dry_run)
-    else:
-        directory = (args.managed_directory or default_managed_directory()).resolve()
-        hooks_dir = (args.managed_hooks_directory.resolve()
-                     if args.managed_hooks_directory else None)
-        result = install_managed_layer(directory, command, dry_run=args.dry_run,
-                                       managed_hooks_dir=hooks_dir)
-    result.update(mode=args.mode, command=command, gate_config=str(config),
-                  enforced_events=sorted(ENFORCED_EVENTS),
-                  observed_events=sorted(OBSERVED_EVENTS),
-                  config_env=CONFIG_ENV)
-    if not args.dry_run:
-        files = gate_source_files() + ([client] if client else [])
-        result["manifest"] = str(write_manifest(gate_directory, command, files))
-    if args.register_service:
-        result["service_task"] = register_service_task(args.python.resolve(strict=True), config,
-                                                       dry_run=args.dry_run)
-    preview = result.pop("preview")
-    print(json.dumps(result, indent=2, ensure_ascii=False))
-    print("\n--- file content ---\n" + preview)
-    if args.layer == "user" and not args.dry_run:
-        print("Restart Codex and accept the hook review prompt; an untrusted hook "
-              "is skipped without an error.")
+    parser.parse_args()
+    print(
+        "Official Codex hook installation/registration is disabled by project policy; "
+        "use the local native guard (scripts/guard-service.bat / scripts/start.sh).",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 
 
 if __name__ == "__main__":

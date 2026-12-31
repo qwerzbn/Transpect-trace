@@ -44,7 +44,8 @@ def checked_text(text: str) -> str:
     return text
 
 
-def inspection_text(value, *, decoded_strings: dict[str, dict | list] | None = None) -> str:
+def inspection_text(value, *, decoded_strings: dict[str, dict | list] | None = None,
+                    line_fields: frozenset[str] = frozenset()) -> str:
     """Flatten key/value context and decode bounded JSON embedded in strings."""
     stack = [(value, 0)]
     parts = []
@@ -78,7 +79,10 @@ def inspection_text(value, *, decoded_strings: dict[str, dict | list] | None = N
         elif isinstance(item, dict):
             for key, child in reversed(list(item.items())):
                 if isinstance(child, str):
-                    stack.append((str(key) + '=' + child, depth))
+                    # Preserve line-initial labels and instructions in message
+                    # text. Credential and data fields retain their key=value.
+                    separator = '=\n' if key in line_fields else '='
+                    stack.append((str(key) + separator + child, depth))
                     # The key=value copy is sufficient for matching, but decode
                     # a JSON-valued string separately without losing its key.
                     if child.strip().removeprefix('\ufeff').startswith(('{', '[')):

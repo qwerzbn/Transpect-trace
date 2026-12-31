@@ -49,34 +49,27 @@ def evidence_paths(root=ROOT):
 
 
 def check(root=ROOT,with_local_evidence=False):
-    required=['src/transpect_trace/'+name for name in ('guard','observe','protect','behavior','flow')]
-    required+=['native','schemas','tests','scripts','deploy','patches','.github']
+    required=['src/transpect_trace/'+name for name in ('guard','observe','protect')]
+    required+=['native','schemas','tests','scripts','deploy','.github']
     missing=[rel for rel in required if not (root/rel).is_dir()]
     inventory = ReleaseInventory.read(root)
-    forbidden=[rel for rel in inventory.index_blobs if (root/rel).is_file() and (rel not in inventory.paths or rel.split('/')[0] in {'.venv','.external','build','runs','dist','.idea'}
+    forbidden=[rel for rel in inventory.index_blobs if (root/rel).is_file() and (rel not in inventory.paths or rel.split('/')[0] in {'.venv','.external','artifacts','build','runs','dist','.idea'}
                or Path(rel).name=='.env' or (Path(rel).name.startswith('.env.') and Path(rel).name!='.env.example'))]
     ignored={rel:subprocess.run(['git','-C',str(root),'check-ignore','--quiet','--',rel],capture_output=True).returncode==0
-             for rel in ['.env','.env.local','.idea/workspace.xml','runs/example/summary.json','build/example.dll']}
+             for rel in ['.env','.env.local','.idea/workspace.xml','artifacts/example/summary.json','runs/example/summary.json','build/example.dll']}
     project=tomllib.loads((root/'pyproject.toml').read_text(encoding='utf-8'))
     entrypoints=project['project']['scripts']
     expected={'ttrace':'transpect_trace.cli:main'}
     from typer.main import get_command
     from transpect_trace.cli import app
     registered=sorted(get_command(app).commands)
-    flow_commands=get_command(app).commands['flow'].commands
-    agent_commands=sorted(flow_commands['agents'].commands) if 'agents' in flow_commands else []
-    scenario_commands=sorted(flow_commands['scenarios'].commands) if 'scenarios' in flow_commands else []
     links=local_links(root)
     evidence=evidence_paths(root) if with_local_evidence else []
-    passed=not missing and not forbidden and all(ignored.values()) and entrypoints==expected and {'guard','observe','protect','behavior','flow'}==set(registered)
+    passed=not missing and not forbidden and all(ignored.values()) and entrypoints==expected and {'guard','protect'}==set(registered)
     passed=passed and not links['missing'] and all(r['exists'] for r in evidence)
-    mail_commands=sorted(flow_commands['knowledge-mail'].commands) if 'knowledge-mail' in flow_commands else []
-    passed=passed and {'run','status','report','agents','scenarios','knowledge-mail'}==set(flow_commands) and agent_commands==['report','run','status'] and scenario_commands==['report','run','status'] and mail_commands==['report','run','status']
     return {'passed':passed,'missing_directories':missing,'forbidden_tracked_paths':forbidden,
             'ignore_checks':ignored,'entrypoints':entrypoints,'cli_commands':registered,
-            'flow_commands':sorted(flow_commands),'agent_flow_commands':agent_commands,
-            'business_scenario_commands':scenario_commands,'links':links,
-            'knowledge_mail_commands':mail_commands,
+            'links':links,
             'evidence_paths':evidence,'local_evidence_checked':with_local_evidence,
             'runtime_capture_certified':False}
 
@@ -91,7 +84,7 @@ def check_wheel(path, root=ROOT):
     for name in names:
         parts=PurePosixPath(name).parts
         if (not (name in expected or parts and parts[0].endswith('.dist-info')) or
-            any(p in {'..','__pycache__','.venv','.external','runs','build','dist'} or p.startswith('.env') for p in parts) or
+            any(p in {'..','__pycache__','.venv','.external','artifacts','runs','build','dist'} or p.startswith('.env') for p in parts) or
             Path(name).suffix.lower() in {'.exe','.dll','.pyd','.pyc','.pdb','.key'}):
             forbidden.append(name)
     missing = sorted(expected.difference(names))

@@ -18,9 +18,11 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "upload_wait.h"
 #include "third_party/minhook/include/MinHook.h"
 #define JSMN_STRICT
 #include "third_party/jsmn/jsmn.h"
@@ -46,7 +48,10 @@
 #define BODY_LIMIT (16u * 1024u * 1024u)
 #define HEADER_LIMIT (64u * 1024u)
 #define FRAME_LIMIT (100u * 1024u * 1024u)
-#define DECISION_MS 2000u
+/* One minute for content review, including the pipe exchange. Keep the
+ * existing short startup handshake independent of long document review. */
+#define DECISION_MS 60000u
+#define CONTROL_MS 2000u
 #define CURSOR_PROBE 24u
 
 /* R9 is an observed, volatile value at this entry. The original function
@@ -892,7 +897,7 @@ static int tool_exec_policy(LPCWSTR application, LPCWSTR command,
                    (size_t)dir_length);
         payload[n++] = '}'; payload[n] = 0;
         allowed = policy("tool.exec", (const unsigned char *)payload, n,
-                         GetTickCount64() + DECISION_MS, NULL, NULL);
+                         GetTickCount64() + upload_reply_wait_ms(payload, n, DECISION_MS), NULL, NULL);
     }
     if (payload) { SecureZeroMemory(payload, capacity); HeapFree(GetProcessHeap(), 0, payload); }
     if (app) { SecureZeroMemory(app, (size_t)app_length); HeapFree(GetProcessHeap(), 0, app); }
@@ -1705,6 +1710,22 @@ static int sanitize_utf8_for_dlp(const unsigned char *src, size_t len,
     return 1;
 }
 
+/* Text-only HTTP events must represent the whole decoded body. Never
+ * approve binary data based on a view where bytes were replaced by spaces. */
+static int complete_http_text(const unsigned char *src, size_t len,
+                              unsigned char **out, size_t *out_len) {
+    size_t replaced = 0;
+    if (len > INT_MAX || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            (const char *)src, (int)len, NULL, 0)) return 0;
+    if (!sanitize_utf8_for_dlp(src, len, out, out_len, &replaced)) return 0;
+    if (!replaced) return 1;
+    SecureZeroMemory(*out, *out_len);
+    HeapFree(GetProcessHeap(), 0, *out);
+    *out = NULL;
+    *out_len = 0;
+    return 0;
+}
+
 static int find_header_end(const unsigned char *buf, size_t len, size_t *out_end) {
     if (len < 4) return 0;
     size_t limit = len < HEADER_LIMIT ? len : HEADER_LIMIT;
@@ -1987,7 +2008,7 @@ static int conn_decide_http(ConnSlot *c, size_t chunk_len, void *emit_ctx,
     unsigned char *clean_body = NULL;
     size_t clean_body_len = 0;
     if (raw_body_len > 0) {
-        if (!sanitize_utf8_for_dlp(raw_body, raw_body_len, &clean_body, &clean_body_len, NULL)) {
+        if (!complete_http_text(raw_body, raw_body_len, &clean_body, &clean_body_len)) {
             if (inflated) { SecureZeroMemory(inflated, inflated_len); HeapFree(GetProcessHeap(), 0, inflated); }
             if (dechunked) { SecureZeroMemory(dechunked, dechunked_len); HeapFree(GetProcessHeap(), 0, dechunked); }
             conn_reset_buffer(c);
@@ -2649,7 +2670,7 @@ static DWORD WINAPI initialize(void *ignored) {
     if (!lease_mutex || lease_state() != LEASE_ACTIVE) return 2;
     lease_stop_event = CreateEventW(NULL, TRUE, FALSE, stop_name);
     if (!lease_stop_event || GetLastError() == ERROR_ALREADY_EXISTS) return 10;
-    if (!policy("native.initialize", NULL, 0, GetTickCount64() + DECISION_MS, NULL, NULL))
+    if (!policy("native.initialize", NULL, 0, GetTickCount64() + CONTROL_MS, NULL, NULL))
         return 3;
     unsigned char *base = (unsigned char *)GetModuleHandleW(NULL);
     if (!base) return 4;
@@ -2718,7 +2739,7 @@ static DWORD WINAPI initialize(void *ignored) {
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
         MH_Uninitialize(); return 7;
     }
-    if (!policy("native.ready", NULL, 0, GetTickCount64() + DECISION_MS, NULL, NULL))
+    if (!policy("native.ready", NULL, 0, GetTickCount64() + CONTROL_MS, NULL, NULL))
         return 8;
     ready_event = CreateEventW(NULL, TRUE, TRUE, ready_name);
     return ready_event ? 0 : 9;
@@ -2786,6 +2807,14 @@ int main(void) {
     unsigned char *san = NULL; size_t san_len = 0, bad = 0;
     if (!sanitize_utf8_for_dlp(mixed, sizeof(mixed), &san, &san_len, &bad) ||
         bad != 2 || san_len != 7 || memcmp(san, "\xe6\xb5\x8b  OK", 7)) return 41;
+    HeapFree(GetProcessHeap(), 0, san);
+
+    san = NULL;
+    const unsigned char nul_body[] = {'a', 0, 'b'};
+    if (complete_http_text(mixed, sizeof(mixed), &san, &san_len) ||
+        complete_http_text(nul_body, sizeof(nul_body), &san, &san_len) || san) return 42;
+    if (!complete_http_text(mixed, 3, &san, &san_len) || san_len != 3 ||
+        memcmp(san, mixed, 3)) return 43;
     HeapFree(GetProcessHeap(), 0, san);
 
     /* 5. General HTTP/1.1 parser: PUT, GET, Upgrade: websocket, unknown encoding */

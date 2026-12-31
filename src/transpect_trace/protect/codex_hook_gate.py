@@ -39,12 +39,13 @@ import sys
 import threading
 import time
 
-from .archive import ArchiveReceipt, EncryptedRequestArchive
+from .archive import ArchiveReceipt, EncryptedRequestArchive, PlaintextRequestArchive
 from . import collection as col
-from .content_dlp import ContentDLPEngine, DLPVerdict, fuse, inspect_safely
+from .content_dlp import RULE_VERSION, ContentDLPEngine, DLPVerdict, fuse, inspect_captured_text
 # Public module-level scoring helper used alongside fuse by policy consumers.
 from .content_dlp import decide as decide
-from .decision_policy import POLICY_VERSION, PolicyDecision, evaluate_policy
+from .decision_policy import CONTEXT_RULES, POLICY_VERSION, PolicyDecision, evaluate_policy
+from .request_budget import DEFAULT_REQUEST_LIMITS
 from .tool_policy import DEFAULT_ALLOWED_HOSTS, ToolPolicy
 
 CONFIG_SCHEMA = "transpect.codex-hook-gate/1.0"
@@ -59,7 +60,6 @@ MODES = frozenset(("enforce", "observe"))
 # `enforce` marks the events whose denial the pinned client honors.
 ENFORCED_EVENTS = frozenset(("UserPromptSubmit", "PreToolUse", "PostToolUse"))
 OBSERVED_EVENTS = frozenset(("PreModelRequest", "SessionStart", "SessionEnd"))
-TOOL_EVENTS = frozenset(("PreToolUse", "PostToolUse"))
 DENY_MESSAGE = {
     "UserPromptSubmit": "本地 DLP 拒绝发送该输入",
     "PreToolUse": "本地 DLP 拒绝该工具调用",
@@ -74,12 +74,13 @@ DENY_MESSAGE = {
 # SHA or package hash. `IMAGE_UNINSPECTED` records an image the engine cannot
 # read; add it to the enforced set to deny every image a tool returns.
 DEFAULT_ENFORCED_CATEGORIES = ("SECRET", "PII", "INTERNAL_DOC", "SOURCE_CODE",
+                               *CONTEXT_RULES,
                                "INSPECTION_ERROR", "SENSITIVE_PATH",
                                "NETWORK_EGRESS", "GATE_TAMPER")
 DEFAULT_ADVISORY_RULE_IDS = ("CODE_STRUCTURE", "ENTROPY_TOKEN", "ENTROPY_TOKEN_DECODED",
                              "IMAGE_UNINSPECTED",
                              "SEMANTIC_SIMILAR_ONLY", "SEMANTIC_CORROBORATED_OBSERVE")
-DEFAULT_OVERRIDE_TTL = 600
+DEFAULT_OVERRIDE_TTL = 0
 _SEMANTIC_MODES = frozenset(("off", "observe", "enforce"))
 _SEMANTIC_BACKENDS = frozenset(("lexical", "onnxruntime", "openvino", "sentence_transformers"))
 _EVENT_NAME = re.compile(rb'"hook_event_name"\s*:\s*"([A-Za-z]{1,64})"')
@@ -110,6 +111,19 @@ def _semantic_analyzer(backend: str, model_dir: Path | None, model_id: str | Non
                              provider=provider)
 
 
+def disabled_context_categories() -> frozenset[str]:
+    """Read deployment switches once per policy instance, never from a request."""
+    disabled = set()
+    for category in CONTEXT_RULES:
+        name = f"TRANSPECT_GATEWAY_{category}"
+        mode = os.environ.get(name, "on").strip().lower()
+        if mode == "off":
+            disabled.add(category)
+        elif mode != "on":
+            raise ValueError(f"{name} must be 'on' or 'off'")
+    return frozenset(disabled)
+
+
 @dataclass(frozen=True)
 class GateConfig:
     mode: str
@@ -118,7 +132,7 @@ class GateConfig:
     registration_directory: Path | None
     enforced_categories: frozenset[str] = frozenset(DEFAULT_ENFORCED_CATEGORIES)
     advisory_rule_ids: frozenset[str] = frozenset(DEFAULT_ADVISORY_RULE_IDS)
-    # 0 disables REVIEW approval codes entirely.
+    # Keep older configs readable. Approval codes have no effect on decisions.
     review_override_ttl_seconds: int = DEFAULT_OVERRIDE_TTL
     override_directory: Path | None = None
     egress_allowed_hosts: frozenset[str] = frozenset(DEFAULT_ALLOWED_HOSTS)
@@ -139,6 +153,12 @@ class GateConfig:
     semantic_thresholds_file: Path | None = None
     # Enable chunk-level detection evidence reuse inside long content items.
     enable_window_cache: bool = True
+    # Resolve once at startup: explicit auto/on/off, then TRANSPECT_GATEWAY_OCR, then auto.
+    ocr_mode: str | None = None
+    # Run standalone file parsing/OCR/scanning in an isolated worker with hard timeout cancellation.
+    isolated_file_worker: bool = True
+    # Store local capture snapshots as unencrypted plaintext files instead of DPAPI+AES-GCM.
+    plaintext_archive: bool = False
 
     _FIELDS = frozenset(("schema", "mode", "archive_directory", "audit_file",
                          "registration_directory", "enforced_categories",
@@ -148,12 +168,21 @@ class GateConfig:
                          "content_index_file", "semantic_index_directory",
                          "semantic_mode", "semantic_enforced_scopes",
                          "semantic_model_dir", "semantic_backend",
-                         "semantic_thresholds_file", "enable_window_cache"))
+                         "semantic_thresholds_file", "enable_window_cache",
+                         "ocr_mode", "isolated_file_worker", "plaintext_archive"))
 
     def __post_init__(self) -> None:
         # Apply the same validation to Python callers and JSON configuration.
         if not isinstance(self.mode, str) or self.mode not in MODES:
             raise ValueError("gate mode must be enforce or observe")
+        # An explicit category list may narrow but never override an off switch.
+        object.__setattr__(self, "enforced_categories",
+                           frozenset(self.enforced_categories) - disabled_context_categories())
+        ttl = self.review_override_ttl_seconds
+        if not isinstance(ttl, int) or isinstance(ttl, bool) or not 0 <= ttl <= 86_400:
+            raise ValueError("review_override_ttl_seconds must be 0..86400")
+        if ttl:
+            object.__setattr__(self, "review_override_ttl_seconds", 0)
         if not isinstance(self.semantic_mode, str) or self.semantic_mode not in _SEMANTIC_MODES:
             raise ValueError("semantic_mode must be off, observe or enforce")
         if not isinstance(self.semantic_backend, str) or self.semantic_backend not in _SEMANTIC_BACKENDS:
@@ -162,6 +191,12 @@ class GateConfig:
             raise ValueError("lexical does not accept semantic_model_dir")
         if not isinstance(self.enable_window_cache, bool):
             raise ValueError("enable_window_cache must be a boolean")
+        from .local_ocr import resolve_ocr_mode
+        object.__setattr__(self, "ocr_mode", resolve_ocr_mode(self.ocr_mode))
+        if not isinstance(self.isolated_file_worker, bool):
+            raise ValueError("isolated_file_worker must be a boolean")
+        if not isinstance(self.plaintext_archive, bool):
+            raise ValueError("plaintext_archive must be a boolean")
         if (not isinstance(self.semantic_enforced_scopes, frozenset)
                 or len(self.semantic_enforced_scopes) > 256
                 or any(not isinstance(scope, str) or not scope.strip()
@@ -190,9 +225,6 @@ class GateConfig:
         base = Path(path).resolve().parent
         registration = value.get("registration_directory")
         audit_file = cls._resolve(base, value["audit_file"])
-        ttl = value.get("review_override_ttl_seconds", DEFAULT_OVERRIDE_TTL)
-        if not isinstance(ttl, int) or isinstance(ttl, bool) or not 0 <= ttl <= 86_400:
-            raise ValueError("review_override_ttl_seconds must be 0..86400")
         override = value.get("override_directory")
         # Absent means next to the audit file; an explicit null disables it.
         collection = value.get("collection_file", audit_file.parent / "collection.jsonl")
@@ -213,6 +245,15 @@ class GateConfig:
         enable_window_cache = value.get("enable_window_cache", True)
         if not isinstance(enable_window_cache, bool):
             raise ValueError("enable_window_cache must be a boolean")
+        ocr_mode = value.get("ocr_mode")
+        if "ocr_mode" in value and not isinstance(ocr_mode, str):
+            raise ValueError("ocr_mode must be a string")
+        isolated_file_worker = value.get("isolated_file_worker", True)
+        if not isinstance(isolated_file_worker, bool):
+            raise ValueError("isolated_file_worker must be a boolean")
+        plaintext_archive = value.get("plaintext_archive", False)
+        if not isinstance(plaintext_archive, bool):
+            raise ValueError("plaintext_archive must be a boolean")
         return cls(
             mode=mode,
             archive_directory=cls._resolve(base, value["archive_directory"]),
@@ -223,9 +264,8 @@ class GateConfig:
                                            DEFAULT_ENFORCED_CATEGORIES),
             advisory_rule_ids=cls._names(value.get("advisory_rule_ids"),
                                          DEFAULT_ADVISORY_RULE_IDS),
-            review_override_ttl_seconds=ttl,
-            override_directory=(cls._resolve(base, override) if override is not None
-                                else audit_file.parent / "review-overrides"),
+            review_override_ttl_seconds=value.get("review_override_ttl_seconds", DEFAULT_OVERRIDE_TTL),
+            override_directory=cls._resolve(base, override) if override is not None else None,
             egress_allowed_hosts=cls._names(value.get("egress_allowed_hosts"),
                                             DEFAULT_ALLOWED_HOSTS),
             protected_paths=tuple(sorted(cls._names(value.get("protected_paths"), ()))),
@@ -242,6 +282,9 @@ class GateConfig:
             semantic_thresholds_file=(cls._resolve(base, semantic_thresholds)
                                       if semantic_thresholds is not None else None),
             enable_window_cache=enable_window_cache,
+            ocr_mode=ocr_mode,
+            isolated_file_worker=isolated_file_worker,
+            plaintext_archive=plaintext_archive,
         )
 
     @staticmethod
@@ -276,11 +319,8 @@ class InspectionTarget:
     """The bytes one event can put on the wire, plus evidence the engine cannot see."""
     label: str
     text: str
-    # Content an approval code binds to; equal content yields an equal binding.
-    binding: str
     findings: list[tuple[str, str, float]] = field(default_factory=list)
     meta: dict = field(default_factory=dict)
-    approvals: list = field(default_factory=list)
 
 
 def leaves(value: object, *, images: list | None = None, depth: int = 0) -> list[str]:
@@ -303,7 +343,10 @@ def leaves(value: object, *, images: list | None = None, depth: int = 0) -> list
     elif isinstance(value, dict):
         for key, item in value.items():
             out.append(str(key))
-            out.extend(leaves(item, images=images, depth=depth + 1))
+            if item is None:
+                out.append("null")
+            else:
+                out.extend(leaves(item, images=images, depth=depth + 1))
     elif isinstance(value, list):
         for item in value:
             out.extend(leaves(item, images=images, depth=depth + 1))
@@ -319,24 +362,15 @@ def inspection_target(event: dict, policy: ToolPolicy | None = None) -> Inspecti
         prompt = event.get("prompt")
         if not isinstance(prompt, str):
             raise ValueError("user prompt text is unavailable")
-        from .review_override import split_approvals
-        stripped, approvals = split_approvals(prompt)
-        # Justifications are user text the model will read, so they are inspected.
-        extra = "\n".join(item.justification for item in approvals if item.justification)
-        text = stripped + ("\n" + extra if extra else "")
-        return InspectionTarget("prompt", text, stripped, approvals=approvals,
-                                meta={"approval_lines": len(approvals)})
+        return InspectionTarget("prompt", prompt)
     tool = event.get("tool_name")
     if not isinstance(tool, str) or not tool:
         raise ValueError("tool name is unavailable")
     if "tool_input" not in event:
         raise ValueError("tool input is unavailable")
-    binding = f"tool_name={tool}\n" + json.dumps(event["tool_input"], ensure_ascii=False,
-                                                 sort_keys=True, separators=(",", ":"))
     if name == "PreToolUse":
         values = leaves(event["tool_input"])
-        target = InspectionTarget("tool_call", f"tool_name={tool}\n" + "\n".join(values),
-                                  binding)
+        target = InspectionTarget("tool_call", f"tool_name={tool}\n" + "\n".join(values))
         if policy is not None:
             target.findings.extend(policy.inspect(tool, values))
         return target
@@ -345,7 +379,7 @@ def inspection_target(event: dict, policy: ToolPolicy | None = None) -> Inspecti
             raise ValueError("tool response is unavailable")
         images: list[int] = []
         values = leaves(event["tool_response"], images=images)
-        target = InspectionTarget("tool_output", "\n".join(values), binding,
+        target = InspectionTarget("tool_output", "\n".join(values),
                                   meta={"image_items": len(images)})
         if images:
             target.findings.append(("INSPECTION_GAP", "IMAGE_UNINSPECTED", 0.60))
@@ -353,9 +387,9 @@ def inspection_target(event: dict, policy: ToolPolicy | None = None) -> Inspecti
     raise ValueError(f"event carries no inspectable content: {name}")
 
 
-def _deny_response(event_name: str, reason: str, hint: str = "") -> dict:
+def _deny_response(event_name: str, reason: str) -> dict:
     """Build only the fields the pinned client accepts for a denial."""
-    message = DENY_MESSAGE[event_name] + f"（{reason}）" + hint
+    message = DENY_MESSAGE[event_name] + f"（{reason}）"
     if event_name == "PreToolUse":
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                        "permissionDecision": "deny",
@@ -363,15 +397,6 @@ def _deny_response(event_name: str, reason: str, hint: str = "") -> dict:
     # UserPromptSubmit and PostToolUse share `decision: block` plus `reason`;
     # for PostToolUse the client sends that reason in place of the output.
     return {"decision": "block", "reason": message}
-
-
-def _override_hint(event_name: str, code: str, ttl: int) -> str:
-    minutes = max(1, ttl // 60)
-    if event_name == "UserPromptSubmit":
-        return (f"。如确认不含敏感信息，在原文末尾另起一行写 `#dlp-approve {code} <理由>` "
-                f"后重新发送（{minutes} 分钟内有效，仅一次）")
-    return (f"。如确认可以放行，请用户回复 `#dlp-approve {code} <理由>`，再让 Agent 重试同一操作"
-            f"（{minutes} 分钟内有效，仅一次）")
 
 
 def _metadata(event: dict) -> dict:
@@ -382,13 +407,14 @@ def _metadata(event: dict) -> dict:
 class CodexHookGate:
     """Decide one hook event; construct the engine lazily so observe stays cheap."""
 
-    def __init__(self, config: GateConfig, *, semantic_runtime=None):
+    def __init__(self, config: GateConfig, *, semantic_runtime=None,
+                 observation_timeout_seconds: float = DEFAULT_REQUEST_LIMITS.observation_seconds):
         self.config = config
-        self._archive: EncryptedRequestArchive | None = None
+        self._archive: EncryptedRequestArchive | PlaintextRequestArchive | None = None
         self._engine: ContentDLPEngine | None = None
-        self._overrides = None
         self._policy_version = "codex-hook-gate/2"
         self._injected_semantic_runtime = semantic_runtime
+        self._observation_timeout_seconds = observation_timeout_seconds
         self._semantic_audit_lock = threading.Lock()
         self.policy = ToolPolicy(allowed_hosts=config.egress_allowed_hosts,
                                  protected_paths=config.protected_paths)
@@ -476,6 +502,7 @@ class CodexHookGate:
         value = {
             "version": self._policy_version,
             "decision_policy": POLICY_VERSION,
+            "rule_version": RULE_VERSION,
             "gate_mode": self.config.mode,
             "enforced_categories": sorted(self.config.enforced_categories),
             "advisory_rule_ids": sorted(self.config.advisory_rule_ids),
@@ -532,17 +559,20 @@ class CodexHookGate:
             thresholds=thresholds,
             hmac_key=subkey,
             observation_sink=self._write_semantic_observation,
+            observation_timeout_seconds=self._observation_timeout_seconds,
         )
         runtime.warmup()
         return runtime
 
-    def _prepare(self) -> tuple[EncryptedRequestArchive, ContentDLPEngine]:
+    def _prepare(self) -> tuple[EncryptedRequestArchive | PlaintextRequestArchive, ContentDLPEngine]:
         if self._archive is None or self._engine is None:
             import hashlib
             import hmac
             from .window_cache import WindowEvidenceCache
 
-            archive = EncryptedRequestArchive(self.config.archive_directory)
+            archive = (PlaintextRequestArchive(self.config.archive_directory)
+                       if self.config.plaintext_archive
+                       else EncryptedRequestArchive(self.config.archive_directory))
             window_cache = None
             if self.config.enable_window_cache:
                 cache_key = hmac.new(
@@ -564,6 +594,8 @@ class CodexHookGate:
                     content_index=content_index,
                     window_cache=window_cache,
                     semantic_runtime=semantic_runtime,
+                    ocr_mode=self.config.ocr_mode,
+                    isolated_file_worker=self.config.isolated_file_worker,
                 )
             else:
                 from .desktop_registration import load_desktop_registration
@@ -575,6 +607,8 @@ class CodexHookGate:
                     content_index=content_index,
                     window_cache=window_cache,
                     semantic_runtime=semantic_runtime,
+                    ocr_mode=self.config.ocr_mode,
+                    isolated_file_worker=self.config.isolated_file_worker,
                 )
             if content_index is not None:
                 ci_tag = content_index.cache_identity[:12]
@@ -582,21 +616,14 @@ class CodexHookGate:
             self._archive, self._engine = archive, engine
         return self._archive, self._engine
 
-    def overrides(self):
-        if self.config.review_override_ttl_seconds <= 0:
-            return None
-        if self._overrides is None:
-            from .review_override import OverrideStore
-            self._overrides = OverrideStore(self.config.override_directory,
-                                            self.config.review_override_ttl_seconds)
-        return self._overrides
-
     def evaluate_policy(self, verdict: DLPVerdict,
-                        extra: tuple[tuple[str, str, float], ...] = ()) -> PolicyDecision:
+                        extra: tuple[tuple[str, str, float], ...] = (), *,
+                        allow_context_history: bool = False) -> PolicyDecision:
         """Apply the same mandatory checks and deployment filters to every route."""
         return evaluate_policy(verdict, extra, mode=self.config.mode,
                                enforced_categories=self.config.enforced_categories,
-                               advisory_rule_ids=self.config.advisory_rule_ids)
+                               advisory_rule_ids=self.config.advisory_rule_ids,
+                               allow_context_history=allow_context_history)
 
     def actionable(self, verdict: DLPVerdict,
                    extra: tuple[tuple[str, str, float], ...] = ()) -> str:
@@ -628,8 +655,6 @@ class CodexHookGate:
         images: list[tuple[ArchiveReceipt, str]] = []
         verdict = None
         target = None
-        override: dict = {}
-        hint = ""
         try:
             target = inspection_target(event, self.policy)
             archive, engine = self._prepare()
@@ -638,24 +663,8 @@ class CodexHookGate:
             # The inspected bytes are durable before any send is authorized.
             receipt = archive.save("model_request", payload)
             record_id = receipt.record_id
-            verdict = inspect_safely(engine.inspect_text, target.text)
+            verdict = inspect_captured_text(engine, target.text)
             policy = self.evaluate_policy(verdict, tuple(target.findings))
-            session = event.get("session_id") if isinstance(event.get("session_id"), str) else ""
-            store = (self.overrides() if policy.action != "BLOCK"
-                     and self.config.mode == "enforce" else None)
-            if name == "UserPromptSubmit" and store is not None and target.approvals:
-                override = self._apply_prompt_approvals(store, target, session, policy.action)
-                if override.get("redeemed"):
-                    policy = policy.approved_review()
-            elif name in TOOL_EVENTS and store is not None and policy.action == "REVIEW":
-                code = store.redeem_tool(name, session, target.binding)
-                if code:
-                    policy = policy.approved_review()
-                    override = {"redeemed": True}
-            if policy.action == "REVIEW" and not policy.released and store is not None:
-                code = store.issue(name, session, target.binding)
-                hint = _override_hint(name, code, self.config.review_override_ttl_seconds)
-                override = {**override, "issued": True}
         except Exception as error:
             policy = PolicyDecision.failed(f"GATE_FAILED_{type(error).__name__}")
 
@@ -669,11 +678,8 @@ class CodexHookGate:
             except Exception:
                 # An item that cannot be recorded is not authorized to leave.
                 policy = PolicyDecision.failed("COLLECTION_UNAVAILABLE")
-                override, hint = {}, ""
-        extra = {"override": override} if override else {}
-        if target is not None and target.meta:
-            extra.update(target.meta)
-        response = {} if policy.released else _deny_response(name, policy.reason, hint)
+        extra = target.meta if target is not None else {}
+        response = {} if policy.released else _deny_response(name, policy.reason)
         return self._outcome(name, event, policy.authorized, policy.reason, response, began, record_id,
                              verdict, target, extra, records, policy=policy)
 
@@ -695,7 +701,7 @@ class CodexHookGate:
                             began: float) -> tuple[dict, ...]:
         """Rows for the content one enforced event archived. No I/O."""
         category, point, match = {
-            "UserPromptSubmit": ("user_prompt", "before_upstream", target.binding),
+            "UserPromptSubmit": ("user_prompt", "before_upstream", target.text),
             # Hook and wire tool arguments differ in shape (Bash/command vs
             # exec_command/cmd), so they are joined by call id, not digest.
             "PreToolUse": ("tool_call_args", "before_execution", None),
@@ -747,18 +753,6 @@ class CodexHookGate:
                 **common, category="user_attachment", location="hook:PreModelRequest/transcript",
                 extra={"ungated_attachments": attachments}))
         return tuple(rows)
-
-    def _apply_prompt_approvals(self, store, target: InspectionTarget, session: str,
-                                action: str) -> dict:
-        granted, redeemed = 0, False
-        for approval in target.approvals:
-            if store.grant(approval.code, session):
-                granted += 1
-            elif (action == "REVIEW" and not redeemed
-                  and store.redeem_prompt(approval.code, session, target.binding)):
-                redeemed = True
-        # A BLOCK verdict is never approved, even with a valid code.
-        return {"granted_tool_codes": granted, "redeemed": redeemed and action == "REVIEW"}
 
     def _observe(self, event: dict) -> dict:
         """Count attachments in this turn that no enforceable hook could inspect."""
@@ -850,7 +844,7 @@ def transcript_attachments(path: Path, turn_id: str) -> int:
 
 # ---- audit log: rotation plus an inter-process lock ----
 
-class _FileLock:
+class AuditFileLock:
     """Exclusive lock on a sidecar file; hook processes run concurrently."""
 
     def __init__(self, path: Path, timeout: float = 10.0):
@@ -898,7 +892,7 @@ def append_audit_line(path: Path, line: str, *, max_bytes: int = MAX_AUDIT_BYTES
     Rotation keeps the newest `keep` files and drops older ones.
     """
     path = Path(path)
-    with _FileLock(path.with_name(path.name + ".lock")):
+    with AuditFileLock(path.with_name(path.name + ".lock")):
         if path.exists() and path.stat().st_size >= max_bytes:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             os.replace(path, path.with_name(f"{path.stem}-{stamp}{path.suffix}"))

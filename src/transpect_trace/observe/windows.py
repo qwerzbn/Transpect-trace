@@ -192,7 +192,6 @@ def inventory():
                 package=json.loads((p/'package.json').read_text(encoding='utf-8'))
                 extensions.append({'path':str(p.resolve()),'version':package['version'],
                                    'backends':[{'path':str(b.resolve()),'sha256':digest(b)} for b in p.rglob('codex.exe')]})
-    from .ecapture import PIN
     return {"schema_version":"transpect.observe.inventory/1.0","platform":"windows-x64",
             "elevated":bool(c.windll.shell32.IsUserAnAdmin()),"clients":rows,"vscode_codex_extensions":extensions,
-            "ecapture_pin":PIN,"can_enforce":False}
+            "can_enforce":False}

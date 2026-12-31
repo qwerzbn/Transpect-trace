@@ -1,12 +1,13 @@
 """One monotonic request budget, an owned archive receipt and deferred cache writes.
 
-This state never comes from client JSON. A pipe or proxy can wrap a policy
+This state never comes from client JSON. A local Hook pipe can wrap a policy
 engine without changing its public evaluate(request) contract.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 import hashlib
 import logging
 import time
@@ -19,6 +20,30 @@ if TYPE_CHECKING:
 DEADLINE = "DECISION_DEADLINE_EXCEEDED"
 REQUEST_SECONDS = 2.0
 INSPECTION_SECONDS = 1.75
+
+
+@dataclass(frozen=True)
+class RequestLimits:
+    """Transport-owned limits. These values never come from an incoming request."""
+
+    seconds: float
+    inspection_seconds: float
+    observation_seconds: float = 1.5
+
+    def scope(self, *, started: float | None = None):
+        return request_scope(started=started, seconds=self.seconds,
+                             inspection_seconds=self.inspection_seconds)
+
+
+DEFAULT_REQUEST_LIMITS = RequestLimits(REQUEST_SECONDS, INSPECTION_SECONDS)
+# The Claude client owns the final 60 s deadline. Leave 250 ms for the IPC
+# response and another 250 ms for the final audit and decision serialization.
+CLAUDE_CLIENT_SECONDS = 60.0
+CLAUDE_REQUEST_LIMITS = RequestLimits(
+    seconds=CLAUDE_CLIENT_SECONDS - 0.25,
+    inspection_seconds=CLAUDE_CLIENT_SECONDS - 0.50,
+    observation_seconds=CLAUDE_CLIENT_SECONDS - 0.50,
+)
 
 
 class RequestBudget:
@@ -48,12 +73,14 @@ class RequestBudget:
         finally:
             lock.release()
 
-    def archive_model(self, archive: EncryptedRequestArchive, body: bytes) -> ArchiveReceipt:
+    def archive_model(self, archive: EncryptedRequestArchive, body: bytes, *,
+                      allow_large: bool = False) -> ArchiveReceipt:
         """Reuse only a receipt saved in this scope by this exact archive for these bytes."""
         if not isinstance(body, bytes):
             raise TypeError("immutable model body required")
         if self._saved is None:
-            receipt = archive.save("model_request", body)
+            receipt = (archive.save("model_request", body, allow_large_model_request=True)
+                       if allow_large else archive.save("model_request", body))
             if (receipt.kind != "model_request" or receipt.body_bytes != len(body)
                     or receipt.body_sha256 != hashlib.sha256(body).hexdigest()):
                 raise ValueError("model archive receipt mismatch")

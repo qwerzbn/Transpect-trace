@@ -1,8 +1,13 @@
 """Local deterministic text detectors and versioned exact registration index."""
 from __future__ import annotations
-import hashlib,re,time
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import Literal
+import hashlib
+import hmac
+import re
+import secrets
+import time
+from typing import Literal, Self
 from pydantic import Field,PrivateAttr,model_validator
 from .models import Record,DetectionFinding
 from transpect_trace.guard.detection import (checked_text, detect_rules, inspection_text,
@@ -13,6 +18,8 @@ VERSION='text-detectors/2'
 
 _MASK=(1<<64)-1
 _BASE=257
+_BLOCK_STARTS = 4096  # Check the deadline once per block, including cache hits.
+_BLOCK_KEY = secrets.token_bytes(32)
 
 
 def _rolling(text):
@@ -64,15 +71,23 @@ class Registration(Record):
 
     @model_validator(mode='after')
     def valid_chunks(self):
-        if not self.chunks or len(self.chunks)>32:raise ValueError('invalid chunk length set')
-        for size,hashes in self.chunks.items():
-            if not 32<=size<=4096 or not 0<len(hashes)<=65536 or any(not re.fullmatch('[a-f0-9]{64}',h) for h in hashes):raise ValueError('invalid fingerprint')
-        if len(self.normalized_chunks)>32:raise ValueError('invalid normalized chunk length set')
-        for size,hashes in self.normalized_chunks.items():
-            if not 32<=size<=4096 or not 0<len(hashes)<=65536 or any(not re.fullmatch('[a-f0-9]{64}',h) for h in hashes):raise ValueError('invalid normalized fingerprint')
-        for actual,expected in ((self.rolling,self.chunks),(self.normalized_rolling,self.normalized_chunks)):
-            if actual and (set(actual)!=set(expected) or any(len(values)!=len(expected[size]) or any(not re.fullmatch('[a-f0-9]{16}',v) for v in values) for size,values in actual.items())):
-                raise ValueError('invalid rolling fingerprint prefilter')
+        if not self.chunks:
+            raise ValueError("invalid chunk length set")
+        for chunks, label in ((self.chunks, ""), (self.normalized_chunks, "normalized ")):
+            if len(chunks) > 32:
+                raise ValueError(f"invalid {label}chunk length set")
+            for size, hashes in chunks.items():
+                if (not 32 <= size <= 4096 or not 1 <= len(hashes) <= 65536
+                        or any(not re.fullmatch("[a-f0-9]{64}", digest) for digest in hashes)):
+                    raise ValueError(f"invalid {label}fingerprint")
+        for tags, chunks in ((self.rolling, self.chunks), (self.normalized_rolling, self.normalized_chunks)):
+            if not tags:
+                continue  # Legacy indexes contain only SHA-256 hashes.
+            if tags.keys() != chunks.keys():
+                raise ValueError("invalid rolling fingerprint prefilter")
+            for size, values in tags.items():
+                if len(values) != len(chunks[size]) or any(not re.fullmatch("[a-f0-9]{16}", v) for v in values):
+                    raise ValueError("invalid rolling fingerprint prefilter")
         return self
 
 class FingerprintDeadline(TimeoutError, ValueError):
@@ -91,6 +106,9 @@ class _Bucket:
     tags: dict[int, set[int]] = field(default_factory=dict)
     legacy: set[int] = field(default_factory=set)
     owners: set[int] = field(default_factory=set)
+    # Keep only the last two scans (typically raw and NFKC views). Publishing
+    # immutable snapshots lets concurrent readers share evidence without locks.
+    misses: tuple[frozenset[bytes], ...] = field(default=(), compare=False, repr=False)
 
     def add(self, index, hashes, rolling):
         self.owners.add(index)
@@ -117,7 +135,46 @@ def _compile(rows, normalized: bool) -> dict[int, _Bucket]:
     return plan
 
 
-def _scan(text, plan, eligible, deadline):
+def _candidate_windows(text: str, size: int, bucket: _Bucket,
+                       legacy: set[int], deadline: float) -> Iterator[tuple[int, int]]:
+    """Yield possible hits. Only a complete absence of tags is reusable."""
+    length = len(text)
+    count = length - size + 1
+    factor = pow(_BASE, size - 1, 1 << 64)
+    reusable = not bucket.legacy and count >= _BLOCK_STARTS
+    previous = bucket.misses
+    misses = set()
+    tags = bucket.tags
+    rolling = None
+    for start in range(0, count, _BLOCK_STARTS):
+        _check_time(deadline)
+        stop = min(start + _BLOCK_STARTS, count)
+        if reusable:
+            # Include the entire last window, even when it crosses the block.
+            block = text[start:stop + size - 1].encode()
+            key = hmac.digest(_BLOCK_KEY, block, "sha256")
+            if any(key in scan for scan in previous):
+                misses.add(key)
+                rolling = None
+                continue
+
+        if rolling is None:
+            rolling = int(_rolling(text[start:start + size]), 16)
+        has_candidate = False
+        for offset in range(start, stop):
+            if legacy or rolling in tags:
+                has_candidate = True
+                yield offset, rolling
+            end = offset + size
+            if end < length:
+                rolling = ((rolling - ord(text[offset]) * factor) * _BASE + ord(text[end])) & _MASK
+        if reusable and not has_candidate:
+            misses.add(key)
+    if reusable:
+        bucket.misses = (frozenset(misses), *previous[:1])
+
+
+def _scan(text: str, plan: dict[int, _Bucket], eligible: set[int], deadline: float) -> set[int]:
     """Traverse each width once, confirming candidate windows with SHA-256."""
     found = set()
     length = len(text)
@@ -131,35 +188,46 @@ def _scan(text, plan, eligible, deadline):
         legacy = bucket.legacy & remaining
         if legacy and length * size > 32 * 1024 * 1024:
             raise ValueError("legacy fingerprint work budget exceeded; rebuild the index for large fields")
-        factor = pow(_BASE, size-1, 1 << 64)
-        rolling = int(_rolling(text[:size]), 16)
-        tags = bucket.tags
         exhausted = set()
         confirmed_bytes = 0
-        for offset in range(length-size+1):
-            if not offset % 4096:
-                _check_time(deadline)
-            if legacy or (rolling in tags and rolling not in exhausted):
-                confirmed_bytes += size
-                if confirmed_bytes > 64 * 1024 * 1024:
-                    raise ValueError("fingerprint candidate budget exceeded")
-                digest = hashlib.sha256(text[offset:offset+size].encode()).hexdigest()
-                owners = bucket.sha.get(digest)
-                if owners:
-                    candidates = tags.get(rolling, set())
-                    matches = owners & (legacy | candidates) & remaining
-                    found.update(matches)
-                    remaining.difference_update(matches)
-                    legacy.difference_update(matches)
-                    if not remaining:
-                        break
-                    if candidates and candidates.isdisjoint(remaining):
-                        exhausted.add(rolling)
-            end = offset + size
-            if end < length:
-                rolling = ((rolling - ord(text[offset]) * factor) * _BASE + ord(text[end])) & _MASK
+        for offset, rolling in _candidate_windows(text, size, bucket, legacy, deadline):
+            if not legacy and rolling in exhausted:
+                continue
+            confirmed_bytes += size
+            if confirmed_bytes > 64 * 1024 * 1024:
+                raise ValueError("fingerprint candidate budget exceeded")
+            digest = hashlib.sha256(text[offset:offset + size].encode()).hexdigest()
+            owners = bucket.sha.get(digest)
+            if not owners:
+                continue
+            candidates = bucket.tags.get(rolling, set())
+            matches = owners & (legacy | candidates) & remaining
+            found.update(matches)
+            remaining.difference_update(matches)
+            legacy.difference_update(matches)
+            if not remaining:
+                break
+            if candidates and candidates.isdisjoint(remaining):
+                exhausted.add(rolling)
     _check_time(deadline)
     return found
+
+
+class _Fingerprints:
+    """Build the two lookup tables and the small-index snapshot from the same slices."""
+
+    def __init__(self, text: str, chunk_size: int):
+        self.sha256 = hashlib.sha256(text.encode()).hexdigest()
+        self.hashes: dict[int, list[str]] = {}
+        self.tags: dict[int, list[str]] = {}
+        self.chunks: list[str] = []
+        for start in range(0, len(text), chunk_size):
+            chunk = text[start:start + chunk_size]
+            if len(chunk) < 32:
+                break
+            self.hashes.setdefault(len(chunk), []).append(hashlib.sha256(chunk.encode()).hexdigest())
+            self.tags.setdefault(len(chunk), []).append(_rolling(chunk))
+            self.chunks.append(chunk)
 
 
 class ContentIndex(Record):
@@ -200,39 +268,41 @@ class ContentIndex(Record):
         return self
 
     @classmethod
-    def register(cls,version,items,chunk_size=128):
-        if not 32<=chunk_size<=4096:raise ValueError('chunk size out of bounds')
-        rows=[];runtime_chunks={}
-        for registration_id,text,sensitivity,data_types in items:
-            if sensitivity not in {'PUBLIC','INTERNAL','CONFIDENTIAL','SECRET','UNKNOWN'}:raise ValueError('invalid sensitivity')
-            if len(text)<32:raise ValueError('registration requires 32 characters')
+    def register(cls, version: str, items: Iterable[tuple[str, str, str, Iterable[str]]],
+                 chunk_size: int = 128) -> Self:
+        """Register (id, text, sensitivity, data types) rows in declaration order."""
+        if not 32 <= chunk_size <= 4096:
+            raise ValueError("chunk size out of bounds")
+        rows = []
+        runtime_chunks = {}
+        for registration_id, text, sensitivity, data_types in items:
+            if sensitivity not in {"PUBLIC", "INTERNAL", "CONFIDENTIAL", "SECRET", "UNKNOWN"}:
+                raise ValueError("invalid sensitivity")
+            if len(text) < 32:
+                raise ValueError("registration requires 32 characters")
             checked_text(text)
-            def fingerprints(value):
-                chunks={};rolling={}
-                for offset in range(0,len(value),chunk_size):
-                    chunk=value[offset:offset+chunk_size]
-                    if len(chunk)>=32:
-                        chunks.setdefault(len(chunk),[]).append(hashlib.sha256(chunk.encode()).hexdigest())
-                        rolling.setdefault(len(chunk),[]).append(_rolling(chunk))
-                return chunks,rolling
-            normalized=normalize_registered_text(text)
-            chunks,rolling=fingerprints(text)
-            normalized_chunks,normalized_rolling=fingerprints(normalized)
-            rows.append(Registration(registration_id=registration_id,sensitivity=sensitivity,data_types=data_types,
-                chunks=chunks,rolling=rolling,normalized_chunks=normalized_chunks,normalized_rolling=normalized_rolling,
-                raw_sha256=hashlib.sha256(text.encode()).hexdigest(),normalized_sha256=hashlib.sha256(normalized.encode()).hexdigest()))
-            runtime_chunks[registration_id]=(
-                [text[offset:offset+chunk_size] for offset in range(0,len(text),chunk_size) if len(text[offset:offset+chunk_size])>=32],
-                [normalized[offset:offset+chunk_size] for offset in range(0,len(normalized),chunk_size) if len(normalized[offset:offset+chunk_size])>=32])
-        index=cls(version=version,registrations=rows)
+            normalized = normalize_registered_text(text)
+            raw = _Fingerprints(text, chunk_size)
+            norm = raw if normalized == text else _Fingerprints(normalized, chunk_size)
+            rows.append(Registration(
+                registration_id=registration_id, sensitivity=sensitivity, data_types=data_types,
+                chunks=raw.hashes, rolling=raw.tags, raw_sha256=raw.sha256,
+                normalized_chunks=norm.hashes, normalized_rolling=norm.tags, normalized_sha256=norm.sha256,
+            ))
+            runtime_chunks[registration_id] = raw.chunks, norm.chunks
+        index = cls(version=version, registrations=rows)
         if sum(len(raw) for raw, _ in runtime_chunks.values()) <= 8:
-            index._runtime_chunks=runtime_chunks
+            index._runtime_chunks = runtime_chunks
         return index
 
-    def matches(self,text):
-        for row,_ in self.matches_with_methods(text):yield row
+    def matches(self, text: str) -> Iterator[Registration]:
+        for row, _ in self.matches_with_methods(text):
+            yield row
 
-    def matches_with_methods(self,text,*,deadline=None):
+    def matches_with_methods(
+        self, text: str, *, deadline: float | None = None,
+    ) -> Iterator[tuple[Registration, Literal["exact", "normalized_bom_crlf"]]]:
+        """Return each registration once, preferring an exact match over a normalized one."""
         if deadline is None:
             deadline = time.monotonic() + 1.25
         _check_time(deadline)

@@ -39,11 +39,36 @@ def _verified_state(client, now):
         evidence["processes"] = [row]
     else:
         del row["experimental"]
+        row["chat_upload_verified"] = True
+        evidence["chat_upload"] = {"ready": True}
         evidence["backends"] = [row]
     return evidence
 
 
-def test_full_state_requires_both_acceptance_fields_and_fresh_liveness():
+@pytest.mark.parametrize("client,key", [("codex", "backends"), ("claude", "processes")])
+def test_tool_launch_counts_are_independent_of_requests_and_network_acceptance(client, key):
+    now = datetime.now()
+    raw = _verified_state(client, now)
+    raw["egress"]["ready"] = False
+    raw[key][0].update(requests=7, allowed=6, denied=1, tools_allowed=0, tools_denied=3)
+    service = hub.service_snapshot(client, raw, running=True, now=now)
+    row, = service["processes"]
+    assert (row["tools_allowed"], row["tools_denied"]) == (0, 3)
+    assert (row["requests"], row["allowed"], row["denied"]) == (7, 6, 1)
+    assert row["state"] == service["status"] == "HOOK_READY_LIMITED"
+    assert not service["egress"]["ready"]
+
+
+def test_legacy_or_invalid_tool_launch_counts_stay_unknown():
+    now = datetime.now()
+    raw = state(now)
+    raw["backends"].append({"pid": 456, "state": "ATTACHING", "tools_allowed": True, "tools_denied": -1})
+    service = hub.service_snapshot("codex", raw, running=True, now=now)
+    for row in service["processes"]:
+        assert row["tools_allowed"] is row["tools_denied"] is None
+
+
+def test_full_state_requires_all_acceptance_fields_and_fresh_liveness():
     now = datetime.now()
     complete = _verified_state("codex", now)
     assert hub.service_snapshot("codex", complete, running=True, now=now)["status"] == "PROTECTED"
@@ -55,10 +80,73 @@ def test_full_state_requires_both_acceptance_fields_and_fresh_liveness():
     assert hub.service_snapshot("codex", complete, running=True, now=now)["status"] == "HOOK_READY_LIMITED"
 
 
+@pytest.mark.parametrize("evidence", [None, {}, {"ready": "true"}, {"ready": False},
+                                      {"reference": "full_path", "fixture_hash_matches": True}])
+def test_model_and_tool_checks_cannot_certify_chat_upload(evidence):
+    now = datetime.now()
+    data = _verified_state("codex", now)
+    if evidence is None:
+        del data["chat_upload"]
+    else:
+        data["chat_upload"] = evidence
+    service = hub.service_snapshot("codex", data, running=True, now=now)
+    assert service["coverage"]["ready"] and service["egress"]["ready"]
+    assert not service["chat_upload"]["ready"]
+    assert service["status"] == "HOOK_READY_LIMITED"
+    assert not service["processes"][0]["chat_upload_verified"]
+
+
+def test_chat_upload_must_cover_each_active_backend():
+    now = datetime.now()
+    data = _verified_state("codex", now)
+    peer = dict(data["backends"][0], pid=234, chat_upload_verified=1)
+    data["backends"].append(peer)
+    service = hub.service_snapshot("codex", data, running=True, now=now)
+    assert service["status"] == "HOOK_READY_LIMITED"
+    assert not service["chat_upload"]["ready"]
+    assert [r["chat_upload_verified"] for r in service["processes"]] == [True, False]
+    peer["state"] = "EXITED"
+    assert hub.service_snapshot("codex", data, running=True, now=now)["status"] == "PROTECTED"
+    data["backends"].clear()
+    assert not hub.service_snapshot("codex", data, running=True, now=now)["chat_upload"]["ready"]
+
+
 def test_missing_state_and_unsupported_version_never_green():
     assert hub.service_snapshot("claude", {}, running=True)["status"] == "STARTING"
     row = {"updated_at": datetime.now().isoformat(), "processes": [{"pid": 1, "state": "UNSUPPORTED_VERSION"}]}
     assert hub.service_snapshot("claude", row, running=True)["status"] == "ATTENTION"
+
+
+@pytest.mark.parametrize("state_name, detail", [
+    ("FAILED", "进程内已有其他版本的 DLL，请重启 Codex"),
+    ("RESTART_REQUIRED", ""),
+])
+def test_codex_dll_conflict_requires_restart_and_cannot_certify_coverage(state_name, detail):
+    now = datetime.now()
+    data = _verified_state("codex", now)
+    data["backends"][0].update(state=state_name, detail=detail)
+    service = hub.service_snapshot("codex", data, running=True, now=now)
+    process, = service["processes"]
+    assert service["status"] == "ATTENTION"
+    assert process["state"] == "RESTART_REQUIRED" and "重启 Codex" in process["detail"]
+    assert not process["attached"] and not process["model_verified"] and not process["chat_upload_verified"]
+    assert not service["coverage"]["ready"] and not service["chat_upload"]["ready"]
+    for running, at, expected in [(False, now, "OFFLINE"), (True, now + timedelta(seconds=16), "STALE")]:
+        historical = hub.service_snapshot("codex", data, running=running, now=at)
+        row, = historical["processes"]
+        assert historical["status"] == row["state"] == expected
+        assert row["source_state"] == "RESTART_REQUIRED"
+        assert "上次" in row["detail"] and "请重启" not in row["detail"]
+
+
+def test_legacy_dll_conflict_mapping_does_not_affect_unrelated_failures():
+    now = datetime.now()
+    for client, key in [("codex", "backends"), ("claude", "processes")]:
+        data = _verified_state(client, now)
+        reason = "进程内已有其他版本的 DLL，请重启 Codex"
+        data[key][0].update(state="FAILED", detail=reason if client == "claude" else "其他失败")
+        service = hub.service_snapshot(client, data, running=True, now=now)
+        assert service["processes"][0]["state"] == "FAILED"
 
 
 def test_failed_backend_has_priority_over_another_ready_backend():
@@ -442,6 +530,8 @@ def _mock_login_task(monkeypatch, clients, *, live_test=False):
         return SimpleNamespace(returncode=0)
 
     def mutex(name):
+        if name == hub.MONITOR_MUTEX:
+            return False
         assert name == hub.MUTEX or name in {hub.SERVICE_MUTEXES[client] for client in clients}
         return True
 
@@ -517,6 +607,7 @@ def test_login_rejects_inconsistent_generation_or_summary(monkeypatch, change, e
 
 
 @pytest.mark.parametrize("client, missing", [
+    ("codex", "chat_upload"),
     ("claude", "started_at"), ("codex", "started_at"), ("claude", "overall"),
     ("claude", "experimental"), ("claude", "process_mode"),
 ])
@@ -545,3 +636,107 @@ def test_cli_does_not_repeat_running_status_from_offline_hub(monkeypatch, capsys
     assert not state["hub_running"] and state["status"] == "OFFLINE"
     assert state["services"]["claude"]["status"] == "OFFLINE"
     assert state["services"]["codex"]["status"] == "DISABLED"
+
+
+@pytest.mark.parametrize("monitor_live", [False, True])
+def test_offline_status_separates_history_and_rechecks_monitor(monkeypatch, capsys, monitor_live):
+    import json
+    launcher, calls = _mock_login_task(monkeypatch, ("codex",))
+    saved = {"status": "RUNNING", "pid": 42, "monitor_running": not monitor_live,
+             "monitor_pid": 99, "session_seconds": {"codex": {"protected": 600}}}
+    hub.atomic_json(hub.STATE_DIR / "state.json", saved)
+    hub.atomic_json(hub.STATE_DIR / "monitor-state.json", {"pid": 100})
+    monkeypatch.setattr(hub, "mutex_running", lambda name: monitor_live and name == hub.MONITOR_MUTEX)
+    assert launcher.status(as_json=True, require_protected="codex") == 1
+    output = json.loads(capsys.readouterr().out)
+    assert not output["readiness"]["passed"]
+    assert output["pid"] is None and output["last_pid"] == 42
+    assert "session_seconds" not in output and output["last_session_seconds"] == saved["session_seconds"]
+    assert output["monitor_running"] is monitor_live
+    assert output["monitor_pid"] == (100 if monitor_live else None)
+    desktop = output["services"]["codex"]
+    assert desktop["supervisor_pid"] is None and desktop["last_supervisor_pid"] == 777
+    assert desktop["processes"][0]["historical"] is True
+    assert launcher.status() == 1
+    text = capsys.readouterr().out
+    assert "守护 PID 777" not in text and "历史 PID 123" in text
+    assert hub.read_json(hub.STATE_DIR / "state.json") == saved and not calls
+
+
+def test_work_session_never_infers_protection_across_gaps_or_pid_reuse():
+    now = datetime.now()
+    history = hub.CoverageHistory()
+    data = _verified_state("codex", now)
+    active = hub.service_snapshot("codex", data, running=True, now=now)
+    waiting = hub.service_snapshot("codex", {**data, "backends": []}, running=True, now=now)
+    assert not any(history.sample(waiting, 0).values())
+    history.sample(waiting, 2)
+    history.sample(active, 3)
+    history.sample(active, 5)
+    history.sample(active, 3605)
+    active["processes"][0]["creation_filetime"] += 1
+    history.sample(active, 3606)
+    active["supervisor_pid"] += 1
+    history.sample(active, 3607)
+    history.sample(waiting, 3608)
+    offline = hub.service_snapshot("codex", data, running=False, now=now)
+    observed = history.sample(offline, 3610)
+    assert observed == {"watching": 2, "protected": 2, "unknown": 3604, "unverified": 2}
+    assert "pid" not in observed
+
+
+@pytest.mark.parametrize("problem", ["none", "stale", "missing_upload", "old_supervisor", "inactive",
+                                     "reused_pid", "missing_generation"])
+def test_strict_status_requires_live_hub_and_process_evidence(problem, monkeypatch, capsys):
+    import json
+    launcher, calls = _mock_login_task(monkeypatch, ("codex", "claude"))
+    live = {hub.MUTEX, hub.SERVICE_MUTEXES["codex"], hub.SERVICE_MUTEXES["claude"]}
+    monkeypatch.setattr(hub, "mutex_running", lambda name: name in live)
+    manager = hub.Hub()
+    saved = manager.snapshot({"codex": True, "claude": True, "monitor": False}, 0)
+    if problem == "stale":
+        saved["updated_at"] = (datetime.now() - timedelta(seconds=11)).isoformat()
+    elif problem == "missing_upload":
+        del saved["services"]["codex"]["chat_upload"]
+    elif problem == "old_supervisor":
+        saved["services"]["codex"]["supervisor_pid"] += 1
+    elif problem == "reused_pid":
+        saved["services"]["codex"]["processes"][0]["creation_filetime"] += 1
+    elif problem == "missing_generation":
+        del saved["services"]["codex"]["processes"][0]["creation_filetime"]
+    elif problem == "inactive":
+        hub.set_service_enabled("codex", False)
+    hub.atomic_json(hub.STATE_DIR / "state.json", saved)
+    assert launcher.status(as_json=True, require_protected="codex") == (0 if problem == "none" else 2)
+    output = json.loads(capsys.readouterr().out)
+    assert output["readiness"]["passed"] == (problem == "none")
+    assert output["session_seconds"] == saved["session_seconds"]
+    assert launcher.status() == 0 and not calls
+
+
+def test_start_wait_ready_waits_for_enabled_supervisors_and_prints_status(tmp_path, monkeypatch, capsys):
+    launcher = _launcher_module()
+    monkeypatch.setattr(hub, "STATE_DIR", tmp_path / "guard-hub")
+    (tmp_path / "guard-hub").mkdir()
+    now = datetime.now()
+    for client in ("codex", "claude"):
+        path = tmp_path / hub.SERVICE_DIRS[client] / "state.json"
+        hub.atomic_json(path, _verified_state(client, now))
+    started = {"hub": False}
+
+    def launch(_args, **_kwargs):
+        started["hub"] = True
+        hub.atomic_json(hub.STATE_DIR / "state.json", {
+            "status": "RUNNING", "pid": 4321,
+            "started_at": now.isoformat(timespec="seconds"),
+            "updated_at": now.isoformat(timespec="seconds"),
+        })
+        return Process()
+
+    monkeypatch.setattr(hub, "hidden_process", launch)
+    monkeypatch.setattr(hub, "mutex_running", lambda name: started["hub"] and name != hub.MONITOR_MUTEX)
+    assert launcher.start(wait_ready=True) == 0
+    out = capsys.readouterr().out
+    assert "统一守护已启动" in out
+    assert "统一守护：运行中" in out
+    assert "codex" in out and "claude" in out

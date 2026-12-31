@@ -100,7 +100,7 @@ class DetectionFinding(Record):
 class PolicyVerdict(Record):
     schema_version: Literal['transpect.protect.verdict/1.0']='transpect.protect.verdict/1.0'
     attempt_id: str
-    decision: Literal['ALLOW','BLOCK','REVIEW','UNKNOWN']
+    decision: Literal['ALLOW','BLOCK','UNKNOWN']
     reason: str
     policy_version: str
     requested_action: Literal['none','block_request','block_session','terminate_process']
@@ -122,7 +122,7 @@ class GateRequest(Record):
 class GateReply(Record):
     schema_version: Literal['transpect.protect.reply/1.0']='transpect.protect.reply/1.0'
     attempt_id: str=Field(min_length=1,max_length=64)
-    decision: Literal['ALLOW','BLOCK','REVIEW','UNKNOWN']
+    decision: Literal['ALLOW','BLOCK','UNKNOWN']
     action: Literal['none','block_request','block_session','terminate_process']
     reason: str=Field(max_length=127)
     policy_version: str=Field(max_length=127)

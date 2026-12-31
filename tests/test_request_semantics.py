@@ -1,4 +1,3 @@
-import base64
 import gzip
 import hashlib
 import json
@@ -6,12 +5,7 @@ from pathlib import Path
 
 import jsonschema
 import pytest
-from typer.testing import CliRunner
 
-from transpect_trace.guard.policy import GuardPolicy
-from transpect_trace.observe.cli import app
-from transpect_trace.observe.models import CaptureEvent
-from transpect_trace.observe.pipeline import Pipeline, report
 from transpect_trace.observe.semantics import GROUPS, extract_request
 
 
@@ -142,63 +136,6 @@ def test_boundary_and_encoding_are_independent():
                            content_encoding="gzip").status == "failed"
 
 
-def event(data, sequence, **kw):
-    return CaptureEvent(provider="fixture", capture_point="tls", pid=12, tid=1,
-        creation_filetime=100, connection_id="one", direction="send",
-        sequence=sequence, captured_qpc=20, qpc_frequency=10,
-        application="unknown", data_b64=base64.b64encode(data).decode(), **kw)
-
-
-def test_http_fragments_to_live_pipeline_metadata_and_memory_sink(tmp_path):
-    raw = gzip.compress(json.dumps(sample()).encode())
-    wire = (b"POST /v1/responses HTTP/1.1\r\nHost: fixture.invalid\r\n"
-            b"Authorization: Bearer FAKE_HEADER\r\nCookie: FAKE_COOKIE\r\n"
-            b"Content-Encoding: gzip\r\nContent-Length: " + str(len(raw)).encode() + b"\r\n\r\n" + raw)
-    observed = []
-    p = Pipeline(tmp_path, GuardPolicy(), semantic_sink=observed.append)
-    p.consume(event(wire[:130], 1))
-    assert not observed
-    p.consume(event(wire[130:], 2))
-    p.finish()
-    assert len(observed) == 1 and observed[0].tool_results[0].value == "FAKE_RESULT"
-    assert observed[0].status == "extracted"
-    result = report(tmp_path)["request_semantics"]
-    assert result["counts"] == {"prompt": 1, "context": 2, "tool_calls": 1, "tool_results": 1}
-    for path in tmp_path.glob("*.jsonl"):
-        assert "FAKE_" not in path.read_text(), path.name
-
-
-def test_lost_fragment_never_creates_complete_semantics(tmp_path):
-    p = Pipeline(tmp_path, GuardPolicy())
-    p.consume(event(b'POST /responses HTTP/1.1\r\n', 1))
-    p.consume(event(b'{}', 3, lost_events=1))
-    p.finish()
-    assert not report(tmp_path)["request_semantics"]["available"]
-    assert p.gaps
-
-
-def test_offline_cli_is_redacted_and_never_certifies_capture(tmp_path):
-    source = tmp_path / "body.json"
-    source.write_text(json.dumps(sample()), encoding="utf-8")
-    runner = CliRunner()
-    result = runner.invoke(app, ["extract", "--body-file", str(source)])
-    assert result.exit_code == 0 and "FAKE_" not in result.stdout
-    meta = json.loads(result.stdout)
-    assert meta["completeness"] == "unknown" and meta["status"] == "partial"
-    target = tmp_path / "explicit-fake-content.json"
-    args = ["extract", "--body-file", str(source), "--output", str(target), "--synthetic-content"]
-    result = runner.invoke(app, args)
-    assert result.exit_code == 0 and "FAKE_" not in result.stdout
-    assert json.loads(target.read_text(encoding="utf-8"))["tool_results"][0]["value"] == "FAKE_RESULT"
-    assert runner.invoke(app, args).exit_code != 0  # existing file never overwritten
-
-
-def test_legacy_report_has_no_reconstructed_plaintext(tmp_path):
-    assert report(tmp_path)["request_semantics"] == {
-        "available": False, "results": [], "counts": {"prompt": 0, "context": 0, "tool_calls": 0, "tool_results": 0},
-        "plaintext_exported": False}
-
-
 def test_structured_tool_result_attachment_remains_uninspected():
     value = sample()
     value["input"][3]["output"] = [
@@ -237,46 +174,3 @@ def test_unified_identity_mismatch_rejects_values():
     r = from_unified(unified, raw)
     assert r.status == "failed" and not r.prompt
     assert "unified_body_identity_mismatch" in r.limitations
-
-
-def test_http2_streams_do_not_mix_semantics(tmp_path):
-    from h2.connection import H2Connection
-    from h2.config import H2Configuration
-    client = H2Connection(config=H2Configuration(client_side=True, header_encoding="utf-8"))
-    client.initiate_connection()
-    for stream in (1, 3):
-        client.send_headers(stream, [(":method", "POST"), (":scheme", "https"),
-            (":authority", "fixture.invalid"), (":path", "/v1/responses")])
-    for stream in (3, 1):
-        value = sample()
-        value["input"][0]["content"][0]["text"] = f"stream-{stream}"
-        client.send_data(stream, json.dumps(value).encode(), end_stream=True)
-    seen = []
-    p = Pipeline(tmp_path, GuardPolicy(), semantic_sink=seen.append)
-    wire = client.data_to_send()
-    for seq, start in enumerate(range(0, len(wire), 11), 1):
-        p.consume(event(wire[start:start+11], seq))
-    p.finish()
-    assert not p.gaps
-    assert [r.prompt[0].value for r in seen] == ["stream-3", "stream-1"]
-    assert all(r.status == "extracted" and len(r.tool_links) == 1 for r in seen)
-
-
-def test_wss_fragmented_request_to_semantics(tmp_path):
-    import struct
-    def frame(data, opcode=1, fin=True):
-        mask = b"mask"
-        size = bytes([len(data) | 128]) if len(data) < 126 else b"\xfe" + struct.pack("!H", len(data))
-        return bytes([opcode | (128 if fin else 0)]) + size + mask + bytes(x ^ mask[i % 4] for i, x in enumerate(data))
-    seen = []
-    p = Pipeline(tmp_path, GuardPolicy(), semantic_sink=seen.append)
-    p.consume(event(b"GET /responses HTTP/1.1\r\nHost: fixture.invalid\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", 1))
-    response = event(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", 1)
-    p.consume(response.model_copy(update={"direction": "recv"}))
-    raw = json.dumps(dict(sample(), type="response.create")).encode()
-    p.consume(event(frame(raw[:60], fin=False), 2))
-    assert not seen
-    p.consume(event(frame(b"p", opcode=9) + frame(raw[60:], opcode=0), 3))
-    p.finish()
-    assert not p.gaps and len(seen) == 1
-    assert seen[0].status == "extracted" and seen[0].tool_results[0].value == "FAKE_RESULT"

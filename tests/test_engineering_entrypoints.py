@@ -17,9 +17,3 @@ def test_schema_generator_from_unrelated_directory_preserves_public_contracts(tm
     target.write_text(json.dumps(value),encoding='utf-8')
     result=subprocess.run([sys.executable,str(ROOT/'scripts/generate_schemas.py'),'--check','--output',str(tmp_path/'schemas')],cwd=tmp_path,capture_output=True)
     assert result.returncode==1
-
-
-def test_legacy_builders_help_never_builds_from_foreign_cwd(tmp_path):
-    for name in ('build_native.py','build_guard_native.py','build_observe_native.py','build_behavior_native.py','build_egress_native.py','build_ecapture_windows.py','build_content_analysis_agent.py'):
-        subprocess.run([sys.executable,str(ROOT/'scripts'/name),'--help'],cwd=tmp_path,check=True,capture_output=True)
-    assert not list(tmp_path.iterdir())

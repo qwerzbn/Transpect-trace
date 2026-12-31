@@ -29,10 +29,15 @@ _MAX_RETRY_RULE_CHARS = 4096
 
 def _content_position(location: str) -> tuple[int, int] | None:
     parts = location.split("/")
-    if len(parts) < 3 or parts[1] != "messages" or not parts[2].isdigit():
+    if len(parts) < 3 or not parts[2].isdigit():
         return None
-    content = int(parts[4]) if len(parts) > 4 and parts[3] == "content" and parts[4].isdigit() else -1
-    return int(parts[2]), content
+    if parts[1] == "messages":
+        content = int(parts[4]) if len(parts) > 4 and parts[3] == "content" and parts[4].isdigit() else -1
+        return int(parts[2]), content
+    if parts[1] == "contents":
+        part = int(parts[4]) if len(parts) > 4 and parts[3] == "parts" and parts[4].isdigit() else -1
+        return int(parts[2]), part
+    return None
 
 
 _CODEX_INPUT_POSITION = re.compile(
@@ -83,6 +88,7 @@ class CachedItem:
     # Evidence is metadata only. Cross-item decisions are recomputed for each
     # new request because the surrounding record can change.
     verdict: DLPVerdict | None = None
+    high_confidence: bool = False
 
 
 @dataclass(frozen=True)
@@ -93,6 +99,7 @@ class HistoryDenial:
     location: str
     boundary: tuple[int, int]
     turn_id: str | None
+    exact_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,6 +226,14 @@ class ItemBinding:
     delta_key: bytes | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingDenial:
+    binding: ItemBinding
+    item: CollectedItem
+    paired_path: bool
+    high_confidence: bool
+
+
 class RequestHistory:
     """Track blocked locations and later safe turns for one request only."""
 
@@ -230,7 +245,10 @@ class RequestHistory:
             raise ValueError("request history does not match the parsed body")
         self.codex = bool(codex and wire and (protocol, wire.format) in (
             ("http", "responses"), ("wss", "wss_response_create")))
-        self.claude = bool(claude and wire and wire.format == "anthropic_messages" and protocol == "http")
+        self.claude = bool(
+            claude and wire and protocol == "http"
+            and wire.format in ("anthropic_messages", "chat_completions", "gemini_generate_content")
+        )
         self._incremental = bool(wire and wire.incremental)
         self._locate = _codex_input_position if self.codex else _content_position
         ids = wire.correlation if wire else {}
@@ -249,7 +267,7 @@ class RequestHistory:
         self._last_safe_user: tuple[int, int] | None = None
         self._fresh = False
         self._last_user: tuple[int, int] | None = None
-        self._pending: list[tuple[ItemBinding, CollectedItem, bool]] = []
+        self._pending: list[_PendingDenial] = []
 
     def _item_key(self, item: CollectedItem) -> bytes:
         # Repeating a secret at a different position is a new submission.
@@ -293,6 +311,8 @@ class RequestHistory:
                 proof = replace(delta, location=item.location, boundary=binding.position)
         if proof is None and (trimmed := self._trimmed_key(item)) is not None:
             proof = self.cache.prior_denial(self.session, trimmed)
+            if proof and proof.exact_only:
+                return None
         if (proof is not None and proof.location == item.location
                 and (not self.codex or (proof.turn_id and proof.turn_id != self._turn_id))):
             return proof
@@ -320,7 +340,9 @@ class RequestHistory:
                            and any(cat == "SENSITIVE_PATH" for cat, _, _ in findings or ()))
             if paired_path or (policy.history_eligible and action == "BLOCK"
                                and item.category in ("user_prompt", "tool_output")):
-                self._pending.append((binding, item, paired_path))
+                # Medium-strength context rules must match the original
+                # bytes even where Claude normally trims trailing whitespace.
+                self._pending.append(_PendingDenial(binding, item, paired_path, policy.high_confidence))
         proof = None if self._incremental else self._proof(item, binding)
         if proof is None:
             self._fresh = True
@@ -334,18 +356,22 @@ class RequestHistory:
 
     def commit_denials(self, request_id: str, items: list[CollectedItem]) -> None:
         """Remember only individually confirmed denials and uniquely paired tool paths."""
-        blocked_calls = {item.call_id for _, item, _ in self._pending
-                         if item.category == "tool_output" and item.call_id}
+        # A context-only match is evidence for that exact output alone. It
+        # cannot authorize removing an independently denied tool argument.
+        blocked_calls = {p.item.call_id for p in self._pending
+                         if p.high_confidence and p.item.category == "tool_output" and p.item.call_id}
         call_counts = Counter(item.call_id for item in items if item.category == "tool_call_args")
         entries: dict[bytes, HistoryDenial] = {}
-        for binding, item, paired_path in self._pending:
-            if paired_path and (item.call_id not in blocked_calls or call_counts[item.call_id] != 1):
+        for pending in self._pending:
+            binding, item = pending.binding, pending.item
+            if pending.paired_path and (item.call_id not in blocked_calls or call_counts[item.call_id] != 1):
                 continue
             boundary = max(binding.position, self._last_user or binding.position)
-            proof = HistoryDenial(request_id, item.location, boundary, self._turn_id)
+            proof = HistoryDenial(request_id, item.location, boundary, self._turn_id,
+                                  exact_only=not pending.high_confidence)
             entries[binding.key] = proof
             if self._incremental and binding.delta_key is not None:
                 entries[binding.delta_key] = proof
-            if (trimmed := self._trimmed_key(item)) is not None:
+            if not proof.exact_only and (trimmed := self._trimmed_key(item)) is not None:
                 entries[trimmed] = proof
         self.cache.record_denials(self.session, entries)

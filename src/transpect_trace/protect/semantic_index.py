@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import hmac
+from itertools import islice
 import json
 import math
 import os
@@ -31,6 +32,9 @@ from .semantic_verifier import (
 
 INDEX_SCHEMA_VERSION = "transpect.protect.semantic-index/2.0"
 SEMANTIC_CHUNKER_VERSION = "para-token-window/2"
+# Bump when lexical extraction changes without changing the readable feature
+# format. Earlier snapshots have SQLite's default user_version of zero.
+_LEXICAL_EXTRACTOR_VERSION = 1
 DEFAULT_CHUNK_TOKENS = 256
 DEFAULT_OVERLAP_TOKENS = 64
 DEFAULT_MAX_MODEL_TOKENS = 512
@@ -61,15 +65,17 @@ def estimate_token_units(text: str) -> list[tuple[int, int]]:
     These are only size estimates, not a tokenizer or a token-limit guarantee.
     A configured model's counter, including its special tokens, checks each chunk.
     """
-    spans: list[tuple[int, int]] = []
+    return list(_token_units(text))
+
+
+def _token_units(text: str):
     for match in _TOKEN_RE.finditer(text):
         start, end = match.start(), match.end()
         if end - start <= 6:
-            spans.append((start, end))
+            yield start, end
         else:
             for sub in range(start, end, 6):
-                spans.append((sub, min(end, sub + 6)))
-    return spans
+                yield sub, min(end, sub + 6)
 
 
 class LexicalAnalyzer:
@@ -176,37 +182,26 @@ def chunk_semantic_text(
             raise TimeoutError("semantic tokenization deadline exceeded")
         return count
 
-    # Split into paragraphs preserving character offsets.
-    paragraphs: list[tuple[int, int]] = []
-    for match in re.finditer(r"[^\n]+(?:\n(?!\n)[^\n]*)*", text):
-        s, e = match.start(), match.end()
-        if text[s:e].strip():
-            paragraphs.append((s, e))
-
-    if not paragraphs:
-        return ()
-
     raw_spans: list[tuple[int, int]] = []
     current_start: int | None = None
     current_end: int = 0
 
     def emit_oversized(start: int, end: int) -> None:
-        segment = text[start:end]
-        units = estimate_token_units(segment)
-        if not units:
-            return
-        idx = 0
-        while idx < len(units):
-            window_end_idx = min(len(units), idx + chunk_tokens)
-            sub_start = start + units[idx][0]
+        # One extra unit differentiates an exact final window from a
+        # nonfinal one. Never allocate a tuple for every token in a long log.
+        remaining = _token_units(text[start:end])
+        units = list(islice(remaining, chunk_tokens + 1))
+        while units:
+            window_end_idx = min(len(units), chunk_tokens)
+            sub_start = start + units[0][0]
             sub_end = start + units[window_end_idx - 1][1]
             # Shrink if the real model tokenizer reports more tokens than estimated.
-            while token_counter is not None and window_end_idx > idx + 1:
-                if count_toks(text[sub_start:sub_end]) <= max_model_tokens:
-                    break
-                window_end_idx = max(idx + 1, idx + (window_end_idx - idx) * 3 // 4)
+            size = count_toks(text[sub_start:sub_end]) if token_counter is not None else window_end_idx
+            while window_end_idx > 1 and size > max_model_tokens:
+                window_end_idx = max(1, window_end_idx * 3 // 4)
                 sub_end = start + units[window_end_idx - 1][1]
-            if token_counter is not None and count_toks(text[sub_start:sub_end]) > max_model_tokens:
+                size = count_toks(text[sub_start:sub_end])
+            if size > max_model_tokens:
                 # Single unit still exceeded model limit -> split by characters.
                 char_pos = sub_start
                 while char_pos < sub_end:
@@ -224,10 +219,14 @@ def chunk_semantic_text(
                 break
             # Shrinking changes the number of covered units. Advancing by the
             # original step can skip entire intervals (and the final suffix).
-            overlap = min(overlap_tokens, window_end_idx - idx - 1)
-            idx = max(idx + 1, window_end_idx - overlap)
+            advance = max(1, window_end_idx - overlap_tokens)
+            del units[:advance]
+            units.extend(islice(remaining, advance))
 
-    for p_start, p_end in paragraphs:
+    for paragraph in re.finditer(r"[^\n]+(?:\n(?!\n)[^\n]*)*", text):
+        p_start, p_end = paragraph.span()
+        if not text[p_start:p_end].strip():
+            continue
         p_tokens = count_toks(text[p_start:p_end])
         if p_tokens > chunk_tokens:
             if current_start is not None:
@@ -339,7 +338,11 @@ def _read_json(path: Path) -> dict:
     return value
 
 
-def _init_schema(conn: sqlite3.Connection) -> None:
+def _lexical_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _init_schema(conn: sqlite3.Connection, *, lexical_version: int = 0) -> None:
     conn.executescript(
         """
         PRAGMA journal_mode = DELETE;
@@ -376,6 +379,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    if lexical_version:
+        conn.execute(f"PRAGMA user_version = {lexical_version}")
 
 
 @dataclass(frozen=True)
@@ -469,7 +474,7 @@ class SemanticIndexStore:
         """Atomically construct and publish a new immutable SQLite snapshot.
 
         If ``previous_snapshot_id`` is provided and uses the exact same model,
-        chunker, and parameters, unchanged documents (matching ``doc_id``,
+        chunker, lexical extractor and parameters, unchanged documents (matching ``doc_id``,
         ``version``, ``source_sha256``) reuse their previously computed chunks
         and embeddings while updated/deleted documents are reflected in the new
         snapshot.
@@ -488,6 +493,7 @@ class SemanticIndexStore:
         tmp_db = self.index_dir / f".snapshot-{snapshot_id}.sqlite.tmp"
         final_db = self.snapshot_path(snapshot_id)
 
+        lexical = isinstance(embedder, LexicalAnalyzer)
         reusable_docs: dict[str, tuple[str, str]] = {}
         prev_conn: sqlite3.Connection | None = None
         if previous_snapshot_id is not None:
@@ -505,6 +511,7 @@ class SemanticIndexStore:
                     and int(meta.get("overlap_tokens", "-1")) == overlap_tokens
                     and int(meta.get("max_model_tokens", "-1")) == max_model_tokens
                     and int(meta.get("vector_dim", "-1")) == embedder.vector_dim
+                    and (not lexical or _lexical_version(prev_conn) == _LEXICAL_EXTRACTOR_VERSION)
                 )
                 if same_params:
                     for doc_id, version, src_sha in prev_conn.execute(
@@ -520,7 +527,7 @@ class SemanticIndexStore:
         try:
             conn = sqlite3.connect(str(tmp_db))
             try:
-                _init_schema(conn)
+                _init_schema(conn, lexical_version=_LEXICAL_EXTRACTOR_VERSION if lexical else 0)
                 for spec, text in docs_list:
                     can_reuse = (
                         prev_conn is not None
@@ -579,7 +586,7 @@ class SemanticIndexStore:
                         token_counter=embedder.count_tokens,
                     )
                     vectors = None
-                    if not isinstance(embedder, LexicalAnalyzer):
+                    if not lexical:
                         vectors = embedder.embed([c.text for c in chunks]) if chunks else []
                         if len(vectors) != len(chunks):
                             raise ValueError("embedder returned mismatched vector count")
@@ -720,7 +727,8 @@ class SemanticIndexStore:
                 raise ValueError("embedder mismatch when removing documents from snapshot")
             conn = sqlite3.connect(str(tmp_db))
             try:
-                _init_schema(conn)
+                version = _lexical_version(prev_conn) if meta["backend"] == LexicalAnalyzer.backend else 0
+                _init_schema(conn, lexical_version=version)
                 kept_docs = 0
                 kept_chunks = 0
                 kept_sources = []

@@ -16,11 +16,11 @@ from _release_files import ReleaseInventory, staged_reader
 
 
 MAX_FILE_SIZE = 1024 * 1024
-PRIVATE_DIRECTORIES = {"runs", "reports", "build", "dist", ".external", ".venv", "__pycache__"}
+PRIVATE_DIRECTORIES = {"artifacts", "runs", "reports", "build", "dist", ".external", ".venv", "__pycache__", "node_modules"}
 PRIVATE_SUFFIXES = {".exe", ".dll", ".pyd", ".pdb", ".pyc", ".key", ".pem",
                     ".zip", ".xz", ".docx", ".pdf", ".enc", ".dpapi", ".sqlite",
                     ".db", ".onnx", ".safetensors"}
-LOCAL_ONLY = {".mcp.json", "scripts/local_workbench_mcp.py",
+LOCAL_ONLY = {".codex/hooks.json", ".mcp.json", "scripts/local_workbench_mcp.py",
               "scripts/local_workbench_mcp.ps1", "scripts/local-workbench-requirements.txt"}
 SOURCE_SUFFIXES = {".py", ".c", ".cpp", ".h", ".ps1", ".bat", ".sh", ".yml", ".yaml"}
 PATTERNS = {
@@ -37,11 +37,11 @@ def _new_sources(root: Path) -> set[str]:
     """Detect pending source files by name only. Never open local-only files."""
     names = subprocess.check_output([
         "git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z",
-        "--", "src", "native", "scripts", "tests", ".github/workflows",
+        "--", "src", "native", "scripts", "tests", "web", ".github/workflows",
     ]).decode("utf-8").split("\0")
     return {name for name in names if name and name.casefold() not in LOCAL_ONLY
             and (Path(name).suffix.lower() in SOURCE_SUFFIXES
-                 or name.startswith("tests/fixtures/semantic_cpu/")
+                 or name.startswith(("web/", "tests/fixtures/semantic_cpu/"))
                  or (name.startswith("tests/fixtures/") and Path(name).suffix.lower() == ".json"))}
 
 
@@ -93,6 +93,12 @@ def audit(root: Path = ROOT, working_tree: bool = False) -> dict:
             path = root / name
             fixture = inventory.binary_fixtures.get(name)
             if name not in inventory.paths:
+                if working_tree and name in inventory.index_blobs:
+                    # A pending deletion leaves the index intact. A dangling link still exists.
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        continue
                 reason = "not_in_release_allowlist"
             elif indexed is not None and name in inventory.non_regular_entries:
                 reason = "non_regular_index_entry"

@@ -61,6 +61,7 @@ class GuardRequest(BaseModel):
 
 class GuardDecision(BaseModel):
     _desktop_wire_body: bytes | None = PrivateAttr(default=None)
+    _display_reason: str | None = PrivateAttr(default=None)
     model_config = ConfigDict(extra="forbid", populate_by_name=True,
                               json_schema_extra={"required":["schema","request_id","decision","action","reason","policy_version"]})
     schema_: Literal["transpect.guard.decision/1.0"] = Field(default="transpect.guard.decision/1.0", alias="schema")
@@ -71,7 +72,7 @@ class GuardDecision(BaseModel):
     policy_version: str = Field(max_length=127)
     # Present only on redact-mode allows: the cleaned body the native gate
     # must forward in place of the original bytes.
-    redacted_payload: str | None = Field(default=None, max_length=18_000_000)
+    redacted_payload: str | None = Field(default=None, max_length=36_000_000)
 
     @model_validator(mode="after")
     def consistent_action(self):

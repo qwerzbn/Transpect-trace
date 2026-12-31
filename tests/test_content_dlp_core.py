@@ -84,7 +84,8 @@ def test_encoded_secret_validators_and_hard_negatives():
     encoded = base64.b64encode(("password=" + SECRET).encode()).decode()
     assert engine.inspect_text(encoded).decision == "BLOCK"
     assert engine.inspect_text("credit card 4111 1111 1111 1111").decision == "BLOCK"
-    assert engine.inspect_text("联系人手机18863794026").decision == "REVIEW"
+    assert engine.inspect_text("联系人手机18863794026").decision == "BLOCK"
+    assert engine.inspect_file_bytes("test.txt", "联系人手机18863794026".encode()).decision == "BLOCK"
     assert engine.inspect_text("旅客护照号G10122691").decision == "BLOCK"
     assert engine.inspect_text("银行卡号6225684192832768").decision != "ALLOW"
     assert engine.inspect_text("reference 6225684192832768").decision == "ALLOW"
@@ -94,15 +95,19 @@ def test_encoded_secret_validators_and_hard_negatives():
     assert ContentDLPEngine(index=_index()).inspect_text("The team will review future steps together.").decision == "ALLOW"
 
 
-def test_entropy_candidate_does_not_supply_its_own_token_context():
+def test_entropy_candidate_does_not_supply_its_own_token_context(tmp_path):
     engine = ContentDLPEngine()
+    gate = CodexHookGate(GateConfig("enforce", tmp_path / "archive", tmp_path / "audit.jsonl", None))
     slug = "02-direct-token-" + SECRET
     memory_path = "Claude memory at C:\\Users\\demo\\.claude\\projects\\" + slug + "\\memory\\"
     path_verdict = engine.inspect_text(memory_path)
     assert "ENTROPY_TOKEN_CONTEXT" not in path_verdict.rule_ids
-    assert path_verdict.decision != "BLOCK"
+    # The detector records a hit, but standalone entropy remains advisory at the gate.
+    assert path_verdict.rule_ids == ("ENTROPY_TOKEN",)
+    assert gate.actionable(path_verdict) == "ALLOW"
     actual_credential = engine.inspect_text("deploy token " + SECRET)
     assert actual_credential.decision == "BLOCK"
+    assert gate.actionable(actual_credential) == "BLOCK"
     assert "ENTROPY_TOKEN_CONTEXT" in actual_credential.rule_ids
 
 
@@ -130,7 +135,7 @@ def test_uninspectable_files_fail_closed():
         ("external.docx", _office("docx", "safe", extra=(
             "word/_rels/document.xml.rels",
             b'<Relationships><Relationship TargetMode="External" Target="https://example.invalid"/></Relationships>'))),
-        ("too_large.txt", b"a" * (16 * 1024 * 1024 + 1)),
+        ("too_large.md", b"a" * (16 * 1024 * 1024 + 1)),
     )
     for filename, data in samples:
         result = engine.inspect_file_bytes(filename, data)
@@ -208,3 +213,79 @@ def test_edm_requires_fields_from_the_same_record():
     engine = ContentDLPEngine(edm_index=index)
     assert engine.inspect_text("Alice Example E20481").decision == "ALLOW"
     assert engine.inspect_text("Alice Example E10293").decision == "BLOCK"
+
+
+def test_repeated_encoded_fields_preserve_each_record_and_registration(monkeypatch):
+    encoded = base64.b64encode(b"E10293").decode()
+    index = EDMIndex.from_records({"a": {"name": "Alice", "id": "E10293"}}, b"k" * 32)
+    probes = []
+    lookup = EDMIndex.is_registered_value
+
+    def counted(self, value):
+        probes.append(value)
+        return lookup(self, value)
+
+    monkeypatch.setattr(EDMIndex, "is_registered_value", counted)
+    engine = ContentDLPEngine(edm_index=index)
+    repeated = (encoded + " next\n") * 40
+    assert engine.inspect_text(repeated + "Alice " + encoded).decision == "BLOCK"
+    assert probes.count("E10293") == 1
+    assert engine.inspect_text(repeated + "Alice").decision == "ALLOW"
+    other = EDMIndex.from_records({"b": {"name": "Alice", "id": "E20481"}}, b"x" * 32)
+    assert ContentDLPEngine(edm_index=other).inspect_text("Alice " + encoded).decision == "ALLOW"
+
+
+def test_fingerprints_deduplicate_within_windows_without_losing_boundary_words(monkeypatch):
+    from transpect_trace.protect import content_dlp
+
+    words = ["alpha"] * 4095 + ["one", "two", "three", "four", "five"]
+    digest = content_dlp._digest
+    expected = {digest(" ".join(words[i:i + 4])) for i in range(len(words) - 3)}
+    calls = []
+
+    def counted(value):
+        calls.append(value)
+        return digest(value)
+
+    monkeypatch.setattr(content_dlp, "_digest", counted)
+    assert content_dlp._shingles(" ".join(words)) == expected
+    assert len(calls) == len(expected)
+
+
+def test_anonymized_placeholder_emails_do_not_block_while_real_or_personal_emails_do():
+    engine = ContentDLPEngine()
+    for masked in (
+        "email: anonymous@example.invalid",
+        "邮箱：ANONYMOUS@EXAMPLE.INVALID",
+        '{"email": "redacted@example.com"}',
+        "email=masked@sub.invalid.",
+        "email: placeholder@example.org",
+    ):
+        verdict = engine.inspect_text(masked)
+        assert verdict.decision == "ALLOW" and "EMAIL" not in verdict.rule_ids, masked
+
+    for sensitive in (
+        "email: person1@example.invalid",
+        "email: operator@example.invalid",
+        "email: qa.person@example.invalid",
+        "email: alice@example.com",
+        "email: anonymous@realcompany.com",
+        "email: anonymous.zhang@example.invalid",
+    ):
+        verdict = engine.inspect_text(sensitive)
+        assert verdict.decision == "BLOCK" and "EMAIL" in verdict.rule_ids, sensitive
+
+    # Mixed records with a placeholder email plus real PII must still block.
+    mixed_phone = engine.inspect_text("email: anonymous@example.invalid, phone: 13800138000")
+    assert mixed_phone.decision == "BLOCK" and "CN_PHONE" in mixed_phone.rule_ids
+    assert "EMAIL" not in mixed_phone.rule_ids
+
+    mixed_email = engine.inspect_text(
+        "email: anonymous@example.invalid\nemail: person1@example.invalid"
+    )
+    assert mixed_email.decision == "BLOCK" and "EMAIL" in mixed_email.rule_ids
+
+    same_record_email = engine.inspect_text(
+        "person1@example.invalid, email: anonymous@example.invalid"
+    )
+    assert same_record_email.decision == "BLOCK" and "EMAIL" in same_record_email.rule_ids

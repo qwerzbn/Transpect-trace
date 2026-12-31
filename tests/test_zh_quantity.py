@@ -65,6 +65,27 @@ def test_unit_boundaries_and_repeating_context():
     ]
 
 
+@pytest.mark.parametrize("rate,value", [
+    ("百分之九", "9"), ("百分之六点五", "6.5"), ("千分之二十五", "2.5"), ("万分之五十", "0.5"),
+])
+def test_lexical_share_preserves_rate_and_leaves_metric_outside_span(rate, value):
+    for gap in ("", " "):
+        text = f"甲方按{rate}{gap}分成。"
+        quantity, = iter_quantities(text, lexical=True)
+        assert (quantity.unit, quantity.value) == ("%", value)
+        assert quantity.raw == text[quantity.start:quantity.end] == rate
+        assert text[quantity.end:].lstrip() == "分成。"
+        assert not _values(text)
+
+
+def test_lexical_share_keeps_currency_and_inexact_quantities_distinct():
+    for text in ("按百分之九分钱", "按百分之九角", "约百分之九分成", "不超过百分之九分成", "百分之九%分成"):
+        assert not list(iter_quantities(text, lexical=True))
+    money, rate = iter_quantities("每笔人民币九分，另按9%分成。", lexical=True)
+    assert (money.unit, money.value) == ("cny", "0.09")
+    assert (rate.unit, rate.value) == ("%", "9")
+
+
 def test_decimal_context_cannot_round_an_identifier_or_quantity():
     with localcontext() as ctx:
         ctx.prec = 3

@@ -88,17 +88,6 @@ def status(run_directory:Path=typer.Argument(...,exists=True,file_okay=False)):
     typer.echo(json.dumps(state,indent=2))
 
 
-@app.command("etw")
-def etw(pid:int=typer.Option(...,min=1),output:Path=typer.Option(Path("runs/guard-etw/events.jsonl")),
-        collector:Path=typer.Option(Path("build/guard/etw.exe"),exists=True)):
-    from .native import process_identity
-    from .etw import collect
-    identity=process_identity(pid)
-    code,index=collect(collector,pid,identity["creation_filetime"],output)
-    typer.echo(json.dumps({"exit_code":code,"events_lost":index.dropped_events,"byte_level_taint_proof":False}))
-    raise typer.Exit(code)
-
-
 @app.command("validate")
 def validate(run_directory:Path=typer.Argument(...,exists=True,file_okay=False),
              output:Path=typer.Option(None,help="Save the metadata-only capability report.")):

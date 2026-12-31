@@ -16,7 +16,9 @@ import uuid
 from pydantic import ValidationError
 import zstandard
 
-from ..protect.request_budget import DEADLINE, RequestBudget, request_scope
+from ..protect.request_budget import (
+    CLAUDE_REQUEST_LIMITS, DEADLINE, DEFAULT_REQUEST_LIMITS, RequestBudget, RequestLimits, current_budget,
+)
 from .policy import GuardDecision, GuardRequest, PolicyEngine
 from .wire import MAX_FRAME_BYTES, encode_frame
 
@@ -198,6 +200,7 @@ def pipe_security(k, client_sid: str | None = None):
 
 class PipeServer:
     desktop_history_wire = False
+    desktop_deny_reason = False
     def __init__(self,pid:int,engine:PolicyEngine,audit:Path,workers:int=4,request_tap=None,
                  client_sid:str|None=None, target_thread_id:str|None=None):
         self.pid,self.engine,self.audit,self.workers=pid,engine,audit,workers
@@ -232,8 +235,35 @@ class PipeServer:
             result.extend(buffer.raw[:read.value])
         return bytes(result)
 
+    def _limits_for(self, request: GuardRequest) -> RequestLimits:
+        limits = getattr(self.engine, "request_limits", DEFAULT_REQUEST_LIMITS)
+        if (current_budget() is not None
+                or (limits is not DEFAULT_REQUEST_LIMITS and limits is not CLAUDE_REQUEST_LIMITS)):
+            return limits
+        if request.kind == "model.request":
+            if limits is DEFAULT_REQUEST_LIMITS:
+                from ..protect.file_limits import has_desktop_attached_files, has_inline_attachment
+                body_text = getattr(request, "payload_utf8", None)
+                if has_desktop_attached_files(body_text):
+                    lower = body_text.casefold() if isinstance(body_text, str) else ""
+                    if ".txt" in lower or ".jsonl" in lower:
+                        return RequestLimits(120.5, 120.0, CLAUDE_REQUEST_LIMITS.observation_seconds)
+                    return CLAUDE_REQUEST_LIMITS
+                if has_inline_attachment(body_text):
+                    return CLAUDE_REQUEST_LIMITS
+            return limits
+        if request.kind != "tool.exec":
+            return limits
+        from ..protect.tool_exec import tool_upload_budget_seconds
+        seconds = tool_upload_budget_seconds(request)
+        if seconds is None:
+            return limits
+        # Leave half a second on both sides of the audit and reply. Only the
+        # transport owns this choice, and the native caller still has a cap.
+        return RequestLimits(seconds + .5, seconds, limits.observation_seconds)
+
     def _evaluate_request(self, request: GuardRequest) -> tuple[GuardDecision, dict | None]:
-        with request_scope() as budget:
+        with self._limits_for(request).scope() as budget:
             try:
                 return self._evaluate_with_budget(request, budget)
             except TimeoutError:
@@ -243,12 +273,22 @@ class PipeServer:
         budget.cancel(DEADLINE)
         decision = GuardDecision(request_id=request.request_id, decision="unknown", action="block_request",
                                  reason=DEADLINE, policy_version=self.engine.policy.version)
+        decision._display_reason = f"内容检测超时，已按安全策略拒绝({DEADLINE}) [请求 {request.request_id}]"
         if row is not None:
             row = {**row, "decision": "unknown", "action": "block_request", "reason": DEADLINE}
+            if "actual_action" in row:
+                row["actual_action"] = "TIMEOUT"
             if "route_decision" in row:
                 row.update(route_decision="deny", released_by_route=False)
                 row["extra"] = {**row.get("extra", {}), "deadline_exceeded": True, "retryable": True}
         return decision, row
+
+    def _audit(self, row):
+        row["captured_at_unix_ns"] = time.time_ns()
+        with self.audit.open("a", encoding="utf-8") as output:
+            output.write(json.dumps(row, ensure_ascii=False) + "\n")
+            output.flush()
+        self.records.append(row)
 
     def _evaluate_with_budget(self, request: GuardRequest, budget: RequestBudget):
         # A scoped trial never enters the policy engine for another chat. This
@@ -266,23 +306,16 @@ class PipeServer:
                                       policy_version=self.engine.policy.version), None)
             with self.scope_lock:
                 self.scope_counts["target"] += 1
-        enforced = request.kind in ("model.request", "network.egress")
-
-        def audit(row):
-            row["captured_at_unix_ns"] = time.time_ns()
-            with self.audit.open("a", encoding="utf-8") as output:
-                output.write(json.dumps(row, ensure_ascii=False) + "\n")
-                output.flush()
-            self.records.append(row)
+        enforced = request.kind in ("model.request", "network.egress", "tool.exec")
 
         def commit(decision: GuardDecision, row: dict | None) -> tuple[GuardDecision, dict | None]:
             if enforced and budget.expired():
                 decision, row = self._timeout(request, budget, row)
             if row:
-                audit(row)
+                self._audit(row)
                 if enforced and budget.expired() and decision.reason != DEADLINE:
                     decision, row = self._timeout(request, budget, row)
-                    audit(row)
+                    self._audit(row)
             return decision, row
 
         # The native collector preloads immutable DLP indexes, uses unique
@@ -306,13 +339,18 @@ class PipeServer:
                         clean = pack_history_zstd(clean, request._compressed_wire_length,
                                                   min(budget.deadline, budget.started + 1.9))
                     decision._desktop_wire_body = clean
-                except (ValueError, TimeoutError, zstandard.ZstdError):
+                except (ValueError, TimeoutError, zstandard.ZstdError) as error:
                     budget.cancel("HISTORY_WIRE_REWRITE_FAILED")
                     decision = GuardDecision(request_id=request.request_id, decision="deny",
                         action="block_request", reason="HISTORY_WIRE_REWRITE_FAILED",
                         policy_version=decision.policy_version)
+                    decision._display_reason = (
+                        f"历史敏感消息清理失败，已拒绝发送(HISTORY_WIRE_REWRITE_FAILED) [请求 {request.request_id}]"
+                    )
                     if row is not None:
                         row.update(decision="deny", action="block_request", reason=decision.reason)
+                        if "actual_action" in row:
+                            row["actual_action"] = "TIMEOUT" if isinstance(error, TimeoutError) else "REJECT"
                         if "route_decision" in row:
                             row.update(route_decision="deny", released_by_route=False)
             return decision, row
@@ -485,13 +523,17 @@ class PipeServer:
                 if self.request_tap:
                     try:self.request_tap(request)
                     except Exception:self.errors.append('observation_tap_failed')
-                with request_scope(started=frame_started) as budget:
+                limits = self._limits_for(request)
+                correction = None
+                with limits.scope(started=frame_started) as budget:
                     decision,row=self._evaluate_request(request)
                     evaluated_qpc=_qpc_now()
                     response=self.decision_frame(decision)
-                    if (request.kind in ("model.request", "network.egress")
+                    if (request.kind in ("model.request", "network.egress", "tool.exec")
                             and budget.expired() and decision.reason != DEADLINE):
                         decision, row = self._timeout(request, budget, row)
+                        if row is not None and "actual_action" in row:
+                            correction = row
                         response = self.decision_frame(decision)
                     sent=w.DWORD()
                     write_complete=(bool(self.k.WriteFile(handle,response,len(response),
@@ -504,6 +546,10 @@ class PipeServer:
                 self._record_decision_delivery(
                     request,decision,len(frame),received_qpc,evaluated_qpc,
                     written_qpc,write_complete,flush_complete)
+                # A deadline crossed during reply encoding supersedes the committed row.
+                if correction is not None:
+                    with self.lock:
+                        self._audit(correction)
                 if not write_complete:
                     raise OSError("incomplete decision write")
                 if request.kind=="native.ready":self.ready.set()
@@ -522,10 +568,26 @@ class PipeServer:
         for thread in self.threads:thread.join(timeout=1)
         if not any(t.is_alive() for t in self.threads):self.k.LocalFree(self.security.descriptor)
 
+    @staticmethod
+    def _sanitize_display_reason(text: str) -> str:
+        """Keep display_reason single-line, quote/backslash-free, and <= 360 UTF-8 bytes."""
+        cleaned = "".join(" " if ord(ch) < 32 or ch in ('"', "\\") else ch for ch in text).strip()
+        encoded = cleaned.encode("utf-8")
+        if len(encoded) <= 360:
+            return cleaned
+        return encoded[:360].decode("utf-8", errors="ignore").rstrip()
+
     def decision_frame(self,decision):
         wire = decision._desktop_wire_body
         if wire is not None:
             header = decision.model_dump(by_alias=True, exclude={"redacted_payload"})
             header["wire_replacement"] = "equal-length-v1"
             return encode_frame(header) + struct.pack("<I", len(wire)) + wire
-        return encode_frame(decision.model_dump(by_alias=True, exclude_none=True))
+        payload = decision.model_dump(by_alias=True, exclude_none=True)
+        if self.desktop_deny_reason and decision.decision != "allow":
+            raw_detail = decision._display_reason or decision.reason
+            if raw_detail:
+                safe_detail = self._sanitize_display_reason(raw_detail)
+                if safe_detail:
+                    payload["display_reason"] = safe_detail
+        return encode_frame(payload)

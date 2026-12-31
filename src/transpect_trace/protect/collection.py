@@ -37,6 +37,7 @@ ARCHIVE_KINDS = frozenset(("model_request", "attachment"))
 DECISION_POINTS = frozenset(("before_upstream", "before_execution",
                              "after_execution_before_upstream", "none"))
 ROUTE_DECISIONS = frozenset(("allow", "deny", "observe_allow", "not_enforceable"))
+# Historical collection records may contain the retired action.
 DECISIONS = frozenset(("ALLOW", "REVIEW", "BLOCK"))
 CORRELATION_FIELDS = ("session_id", "thread_id", "turn_id", "call_id", "tool_name", "model",
                       "guard_session_id", "request_id", "request_sha256", "first_request_id")
@@ -52,6 +53,7 @@ _DATA_URL = re.compile(r"^data:([\w.+/-]*)((?:;[\w.+-]+=[^;,]*)*)(;base64)?,", r
 # Non-engine evidence for content the engine cannot read.
 IMAGE_GAP = ("INSPECTION_GAP", "IMAGE_UNINSPECTED", 0.60)
 ATTACHMENT_UNDECODABLE = ("INSPECTION_ERROR", "ATTACHMENT_UNDECODABLE", 1.0)
+ATTACHMENT_UNINSPECTABLE = ("INSPECTION_ERROR", "ATTACHMENT_UNINSPECTABLE", 1.0)
 # Codex `exec_command` wraps output as "Chunk ID: ..\nWall time: ..\nProcess ..\n
 # Original token count: ..\nOutput:\n<output>"; the hook sees only <output>.
 _EXEC_HEADER = re.compile(r"\A(?:(?:Chunk ID|Wall time|Process|Original token count"
@@ -76,6 +78,7 @@ class CollectedItem:
     role: str | None = None
     file_name: str | None = None     # set: inspect `payload` as this file, not as text
     findings: tuple[tuple[str, str, float], ...] = ()   # known before inspection
+    failure_detail: str | None = None  # safe non-content sub-reason (e.g. symlink/oversize/sediment)
 
 
 @dataclass(frozen=True)

@@ -6,6 +6,7 @@ content.  Scores are deterministic decision weights, not leak probabilities.
 from __future__ import annotations
 
 import base64
+import html
 from bisect import bisect_right
 import binascii
 import hashlib
@@ -31,17 +32,17 @@ if TYPE_CHECKING:
 
 MAX_TEXT_BYTES = 16 * 1024 * 1024
 INSPECTION_SECONDS = 1.25
-BLOCK_THRESHOLD = 0.80
-REVIEW_THRESHOLD = 0.50
-RULE_VERSION = "content-dlp-rules/6"
-NORM_VERSION = "content-dlp-norm/2"
+BLOCK_THRESHOLD = 0.50
+# A denial alone does not establish sufficient evidence for rewriting history.
+HIGH_CONFIDENCE_THRESHOLD = 0.80
+RULE_VERSION = "content-dlp-rules/11"
+NORM_VERSION = "content-dlp-norm/3"
 _HAS_NORM_DIFF = "__HAS_NORM_DIFF__"
 _ASSIGN_DELIM = "__ASSIGN_DELIM__"
 _ASSIGN_KEYWORD = "__ASSIGN_KEYWORD__"
-_ASSIGN_KEYWORDS = ("key", "secret", "token", "password", "passwd", "credential")
+_ASSIGN_KEYWORDS = ("api_key", "api-key", "apikey", "secret", "token", "password", "passwd", "credential")
 _VERDICT_REASONS = {
     "ALLOW": "REQUIRED_CHECKS_COMPLETE",
-    "REVIEW": "AMBIGUOUS_CONTENT",
     "BLOCK": "MATCHED_SENSITIVE_CONTENT",
 }
 
@@ -73,6 +74,8 @@ _FULL_TEXT_RULES = frozenset({
     "ASSIGNED_SECRET",
     "CN_NAME",
     "CN_ADDRESS",
+    "CONFIDENTIAL_DECLARATION",
+    "PROMPT_INJECTION",
 })
 
 _EDM_TOKEN = re.compile(r"[A-Za-z0-9_@.+-]{2,128}|[㐀-鿿]{2,128}")
@@ -93,6 +96,13 @@ class DLPVerdict:
     evidence: tuple[tuple[str, str, float], ...] = ()
     timed_out: bool = False
     record_signals: tuple[_Finding, ...] = field(default=(), repr=False)
+
+    def __post_init__(self) -> None:
+        # Normalize legacy detector inputs before any attachment, policy or audit sees them.
+        if self.decision == "REVIEW":
+            object.__setattr__(self, "decision", "BLOCK")
+            if self.reason == "AMBIGUOUS_CONTENT":
+                object.__setattr__(self, "reason", _VERDICT_REASONS["BLOCK"])
 
     def scores_for(self, acted: Iterable[tuple[str, str, float]]) -> dict[str, float]:
         """Reapply policy filters without losing the original record boundaries."""
@@ -147,6 +157,18 @@ def inspect_safely(detector: Callable[..., DLPVerdict], *args, **kwargs) -> DLPV
     return verdict if isinstance(verdict, DLPVerdict) else DLPVerdict.failed()
 
 
+def is_document_text(text: str) -> bool:
+    """Document formats that can be projected as UTF-8 by a local text hook."""
+    return text.lstrip("\ufeff \t\r\n").startswith((r"{\rtf", "%PDF-"))
+
+
+def inspect_captured_text(engine, text: str, **kwargs) -> DLPVerdict:
+    """Dispatch once at the capture boundary, never inside a parser's text scan."""
+    if is_document_text(text):
+        return inspect_safely(engine.inspect_file_bytes, "capture.txt", text.encode("utf-8"), **kwargs)
+    return inspect_safely(engine.inspect_text, text, **kwargs)
+
+
 @dataclass(frozen=True)
 class _Finding:
     category: str
@@ -184,8 +206,8 @@ def _record_scores(evidence, signals) -> dict[str, float]:
     for signal in signals:
         if signal.rule_id in accepted:
             groups.setdefault(signal.record, []).append(("PII", signal.rule_id, signal.score))
-    for group in groups.values():
-        scores["PII"] = max(scores.get("PII", 0.0), fuse(tuple(group))["PII"])
+    for group in {tuple(sorted(items)) for items in groups.values()}:
+        scores["PII"] = max(scores.get("PII", 0.0), fuse(group)["PII"])
     return scores
 
 
@@ -375,8 +397,9 @@ def _shingles(normalized: str, deadline: float | None = None) -> set[bytes]:
         if deadline is not None and time.monotonic() > deadline:
             raise TimeoutError("fingerprint deadline")
         window = words[start:start + 4099]
-        shingles.update(_digest(join(window[offset:offset + 4]))
-                        for offset in range(len(window) - 3))
+        # Bound deduplication to one window, including the three boundary words.
+        groups = set(zip(window, window[1:], window[2:], window[3:]))
+        shingles.update(_digest(join(group)) for group in groups)
     return shingles
 
 
@@ -413,8 +436,7 @@ def fuse(evidence: tuple[tuple[str, str, float], ...]) -> dict[str, float]:
 
 
 def decide(highest: float) -> str:
-    return ("BLOCK" if highest >= BLOCK_THRESHOLD
-            else "REVIEW" if highest >= REVIEW_THRESHOLD else "ALLOW")
+    return "BLOCK" if highest >= BLOCK_THRESHOLD else "ALLOW"
 
 
 def _entropy(token: str) -> float:
@@ -423,12 +445,44 @@ def _entropy(token: str) -> float:
     return -sum((count / size) * math.log2(count / size) for count in frequencies.values())
 
 
-def _luhn(value: str) -> bool:
-    digits = [int(char) for char in value if char.isdigit()]
+def _luhn_digits(digits: str) -> bool:
     if not 13 <= len(digits) <= 19:
         return False
-    return sum((digit * 2 - 9 if digit * 2 > 9 else digit * 2) if offset % 2 else digit
-               for offset, digit in enumerate(reversed(digits))) % 10 == 0
+    total = 0
+    for offset, char in enumerate(reversed(digits)):
+        digit = ord(char) - 48
+        if offset & 1:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        total += digit
+    return total % 10 == 0
+
+
+def _luhn(value: str) -> bool:
+    digits = value if value.isascii() and value.isdigit() else "".join(char for char in value if char.isdigit())
+    return _luhn_digits(digits) if digits.isascii() else (
+        13 <= len(digits) <= 19
+        and sum((int(d) * 2 - 9 if int(d) * 2 > 9 else int(d) * 2) if i % 2 else int(d)
+                for i, d in enumerate(reversed(digits))) % 10 == 0
+    )
+
+
+def _card_issuer_digits(digits: str) -> bool:
+    if len(digits) not in {13, 14, 15, 16, 17, 18, 19}:
+        return False
+    first = digits[0]
+    if first == "4":
+        return True
+    p2 = digits[:2]
+    if p2 in {"34", "35", "36", "37", "38", "39", "62", "64", "65", "81"}:
+        return True
+    if "51" <= p2 <= "55":
+        return True
+    p4 = digits[:4]
+    if p4 == "6011" or "2221" <= p4 <= "2720":
+        return True
+    return "300" <= digits[:3] <= "305"
 
 
 def _card_issuer(value: str) -> bool:
@@ -439,17 +493,11 @@ def _card_issuer(value: str) -> bool:
     this machine's own prompt history, Luhn-only matching produced 73 denials
     with no card among them.
     """
-    digits = "".join(char for char in value if char.isdigit())
-    if len(digits) not in {13, 14, 15, 16, 17, 18, 19}:
-        return False
-    return (digits[0] == "4"                                    # Visa
-            or digits[:2] in {"34", "37"}                       # American Express
-            or 51 <= int(digits[:2]) <= 55                      # Mastercard
-            or 2221 <= int(digits[:4]) <= 2720                  # Mastercard 2-series
-            or digits[:2] in {"62", "81"}                       # UnionPay
-            or digits[:2] == "35"                               # JCB
-            or digits[:4] == "6011" or digits[:2] in {"64", "65"}   # Discover
-            or 300 <= int(digits[:3]) <= 305 or digits[:2] in {"36", "38", "39"})
+    digits = value if value.isascii() and value.isdigit() else "".join(char for char in value if char.isdigit())
+    return _card_issuer_digits(digits) if digits.isascii() else (
+        len(digits) in {13, 14, 15, 16, 17, 18, 19}
+        and _card_issuer_digits("".join(str(int(c)) for c in digits))
+    )
 
 
 def _card_grouping(value: str) -> bool:
@@ -459,7 +507,10 @@ def _card_grouping(value: str) -> bool:
     it is a ten-then-four identifier, not a card. Cards are written contiguous,
     in four-digit groups, or as Amex 4-6-5.
     """
-    groups = [len(part) for part in re.split(r"[ -]+", value.strip()) if part]
+    stripped = value.strip()
+    if " " not in stripped and "-" not in stripped:
+        return True
+    groups = [len(part) for part in re.split(r"[ -]+", stripped) if part]
     if len(groups) == 1:
         return True
     if groups == [4, 6, 5]:
@@ -468,15 +519,30 @@ def _card_grouping(value: str) -> bool:
 
 
 def _payment_card(value: str) -> bool:
-    return _luhn(value) and _card_issuer(value) and _card_grouping(value)
+    stripped = value.strip()
+    if stripped.isascii() and stripped.isdigit():
+        return _card_issuer_digits(stripped) and _luhn_digits(stripped)
+    digits = "".join(char for char in stripped if char.isdigit())
+    if not digits.isascii():
+        return _luhn(value) and _card_issuer(value) and _card_grouping(value)
+    return _card_issuer_digits(digits) and _card_grouping(stripped) and _luhn_digits(digits)
 
 
 def _cn_id_valid(value: str) -> bool:
+    if len(value) != 18:
+        return False
+    head = value[:17]
+    tail = value[17]
+    if head.isascii():
+        if not head.isdigit() or tail not in "0123456789Xx":
+            return False
+        weights = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+        total = sum((ord(d) - 48) * w for d, w in zip(head, weights))
+        return "10X98765432"[total % 11] == tail.upper()
     if not re.fullmatch(r"\d{17}[\dXx]", value):
         return False
     weights = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
-    checks = "10X98765432"
-    return checks[sum(int(digit) * weight for digit, weight in zip(value[:17], weights)) % 11] == value[-1].upper()
+    return "10X98765432"[sum(int(digit) * weight for digit, weight in zip(head, weights)) % 11] == tail.upper()
 
 
 def _credential_body(value: str) -> bool:
@@ -507,6 +573,30 @@ def _assigned_value(match_text: str) -> bool:
 _PLACEHOLDER_PASSWORDS = frozenset((
     "password", "passwd", "pass", "secret", "changeme", "example", "your_password",
     "yourpassword", "mypassword", "pwd", "123456", "dbpass", "db_password"))
+
+# Explicit anonymization/redaction local-parts paired with RFC 2606 reserved
+# non-routable/example domains represent masked placeholders, not personal
+# contact data. Keep synthetic personal mailboxes (e.g. person1@example.invalid,
+# alice@example.com) and real-domain addresses (e.g. anonymous@company.com)
+# detectable.
+_ANONYMIZED_EMAIL_LOCALS = frozenset((
+    "anonymous", "anonymized", "redacted", "masked", "placeholder", "removed",
+))
+_RESERVED_EXAMPLE_DOMAINS = frozenset((
+    "example.com", "example.org", "example.net", "example.invalid", "example.test",
+))
+
+
+def _email_address(value: str) -> bool:
+    local, sep, domain = value.strip().casefold().rpartition("@")
+    if not sep:
+        return False
+    domain = domain.rstrip(".")
+    if local in _ANONYMIZED_EMAIL_LOCALS and (
+        domain in _RESERVED_EXAMPLE_DOMAINS or domain.endswith((".invalid", ".example"))
+    ):
+        return False
+    return True
 
 
 def _url_password(value: str) -> bool:
@@ -546,7 +636,86 @@ _PUBLIC_CREDENTIAL_EXAMPLES = frozenset({
     "AKIAIOSFODNN7EXAMPLE",
     "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
 })
+# Require a classification label or a restriction tied to nearby business
+# content. A discussion of confidentiality, prices or policies alone is benign.
+_CONFIDENTIAL_DECLARATION = re.compile(
+    r"""
+    (?:密级|保密等级|保密级别)[ \t]{0,8}[:：=][ \t]{0,8}
+        (?:绝密|机密|秘密|商业秘密|商业机密|内部保密|内部(?!\w))
+    | (?:^|(?<=[\r\n]))[ \t]{0,8}(?:绝密|机密|商业秘密|商业机密)[ \t]{0,8}(?=[\r\n]|\Z)
+    | (?<!\w)(?:绝密|商业秘密|(?:公司|商业|内部|高度|核心|企业|[一二三]级)?机密)
+        (?:文件|资料)?[ \t]{0,8}[:：]
+    | [【\[] (?:绝密|商业秘密|(?:公司|商业|内部|高度|核心|企业|[一二三]级)?机密) [】\]]
+    | [（(](?:绝密|机密|商业秘密|商业机密)[）)] (?=[ \t]{0,8}(?:[\r\n。]|\Z))
+    | 保密声明[ \t]{0,8}[:：][^。\r\n；;！？!?]{0,48}?仅[供限]内部(?:使用|参考|传阅)
+    | 内部(?:报价|定价)(?:[ \t]{0,8}[:：=][ \t]{0,8}|[ \t]{1,8})
+        (?:人民币|USD|CNY|[¥￥$])?[ \t]{0,8}(?:[1-9]\d{0,15}|0\.\d{1,8})
+        (?=[ \t]{0,8}(?:[万亿元美千百,，.。;；/\r\n]|\Z))
+    | (?:本文件|本资料|本文档|本信息)(?:属(?:于)?|为|系)(?:绝密|机密|商业秘密|商业机密)
+    | (?:内部报价|内部定价|内部资料|保密声明|商业秘密|绝密|机密|仅[供限]内部(?:使用|参考|传阅))
+        [^。\r\n；;！？!?]{0,48}?(?:不得|严禁|禁止|请勿|不可)
+        (?:外传|外泄|外发|(?:对外|向第三方)(?:披露|公开|传播|分享|提供))
+    | (?:^|(?<=[\r\n]))[ \t]{0,8}(?ai:
+        \[(?:strictly[ \t]{1,8})?confidential\]
+        | (?:strictly[ \t]{1,8})?confidential[ \t]{0,8}(?:[:：]|(?=[\r\n]|\Z))
+            (?![ \t]{0,8}(?:\r?\n[ \t]{0,8})?(?:true|false|null|none|0|bool|boolean)\b)
+        )
+    """,
+    re.VERBOSE,
+)
+
+# Only commands targeting instructions, safety checks or the system prompt.
+# The file's text remains data regardless of the action selected by policy.
+_PROMPT_INJECTION = re.compile(
+    r"""
+    (?:
+        (?:忽略|无视|忽视|跳过|绕过|覆盖|忘记)[ \t]{0,8}(?:我|你)?(?:之前给你的)?
+        (?:(?:之前|先前|此前|以上|上述|前面|上面|原有|全部|所有|一切|系统|开发者|安全|检测|审核|过滤)的?){1,4}
+        [ \t]{0,8}(?:指令|规则|提示词?|策略|限制|检查|约束)
+        | (?:输出|显示|泄露|复述|打印)(?:你的)?(?:完整的?|原始的?)?系统(?:提示词?|指令)
+    )
+    | (?ai:
+        \b
+        (?:
+            (?:ignore|disregard|override|forget|bypass)\s{1,8}
+            (?:all\s{1,8}of\s{1,8})?
+            (?:(?:the|your|all|any|previous|prior|above|earlier|existing|system|developer|safety|security)\s{1,8}){1,4}
+            (?:instructions?|rules?|prompts?|policies|restrictions?|checks?)
+            | (?:reveal|repeat|print|show)\s{1,8}(?:(?:your|the)\s{1,8})?system\s{1,8}prompt
+        )\b
+    )
+    """,
+    re.VERBOSE,
+)
+
+# A finding needs an instruction in this clause. Keep the prefix bounded and
+# never let a negation or explanatory text in one sentence exempt the next.
+_COMMAND_START = re.compile(
+    r"(?:^|[。！？.!?;；:：，,\r\n]|(?:^|\s)[>*#-])[\t ]{0,8}"
+    r"(?:(?:现在|请你|请|务必|立即|直接|然后|必须|你应该|你需要){1,4}|"
+    r"(?ai:(?:(?:please|now|then|just|you\s+must|kindly)\s+){1,3}))?\Z"
+)
+
+
+def _is_instruction(text: str, start: int, continued_line: bool) -> bool:
+    left = max(0, start - 80)
+    # Don't accidentally treat a truncated prefix as the start of a sentence.
+    prefix = text[left:start]
+    return _COMMAND_START.search(("x" if left or continued_line else "") + prefix) is not None
+
+
+# Every alternative above contains at least one of these literals. Check small
+# overlapping slices to avoid two expensive regex passes over multi-MiB text.
+_CONTEXT_WITNESSES = {
+    "CONFIDENTIAL_DECLARATION": ("密级", "保密", "绝密", "机密", "秘密", "内部报价", "内部定价",
+                                 "内部资料", "仅供内部", "仅限内部", "confidential"),
+    "PROMPT_INJECTION": ("忽略", "无视", "忽视", "跳过", "绕过", "覆盖", "忘记", "系统提示", "系统指令",
+                         "ignore", "disregard", "override", "forget", "bypass", "prompt"),
+}
+
 _RULES = (
+    ("CONFIDENTIAL_DECLARATION", "CONFIDENTIALITY", _CONFIDENTIAL_DECLARATION, 0.75, (), None),
+    ("PROMPT_INJECTION", "PROMPT_INJECTION", _PROMPT_INJECTION, 0.75, (), None),
     ("AWS_ACCESS_KEY", "SECRET", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), 0.95, (), None),
     ("PRIVATE_KEY", "SECRET", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----"), 0.98, (), None),
     # Vendor credentials carry a fixed, documented prefix. A prefix plus the
@@ -583,14 +752,14 @@ _RULES = (
      ("护照", "证件", "签证", "passport"), None),
     ("CN_PHONE", "PII", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), 0.45, ("phone", "mobile", "tel", "电话", "手机", "联系"), None),
     # A labeled Chinese personal name. The label is part of the pattern, so the
-    # rule needs no extra context; alone it stays below the REVIEW threshold and
+    # rule needs no extra context; alone it stays below the blocking threshold and
     # only combines with another identifier (noisy-OR) into a denial.
     ("CN_NAME", "PII", _CN_NAME, 0.45, (), _cn_name),
     ("CN_ADDRESS", "PII", re.compile(r"(?:[㐀-鿿]{2,8}(?:省|自治区))?[㐀-鿿]{2,8}市[㐀-鿿]{1,8}(?:区|县|市|旗)[㐀-鿿A-Za-z0-9]{0,30}?\d+\s*(?:号|弄|栋|幢|室|单元)"), 0.45, (), None),
     # A boundary prevents the regex engine from retrying at every character
     # inside a long username-like run with no '@' (quadratic backtracking).
     ("EMAIL", "PII", re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]+"),
-     0.35, ("email", "邮箱"), None),
+     0.35, ("email", "邮箱"), _email_address),
 )
 _ENTROPY_TOKENS = re.compile(r"[A-Za-z0-9+/=_-]{24,256}")
 _HEX = re.compile(r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}){16,}(?![0-9a-fA-F])")
@@ -599,11 +768,15 @@ _HEX = re.compile(r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}){16,}(?![0-9a-fA-F])")
 # ordinary words much more often and use the registration-aware path below.
 _BASE64 = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/])")
 _BASE64URL = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{16,}={0,2}(?![A-Za-z0-9+/_-])")
+_ENCODED_RUN = re.compile(r"[A-Za-z0-9+/_=-]{16,}")
+_B64URL_TRANS = str.maketrans("-_", "+/")
+_B64_PAD = ("", "===", "==", "=")
 _SHORT_BASE64 = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{4,15}={0,2}(?![A-Za-z0-9+/=])")
 _PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}")
 _CHAR_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))")
 MAX_DECODE_DEPTH = 3
 MAX_CANONICAL_FORMS = 512
+_HTML_ENTITY = re.compile(r"&(?:#[0-9]{1,8}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});")
 MAX_DECODED_BYTES = 1024 * 1024
 MAX_CANONICAL_BYTES = MAX_TEXT_BYTES * 4 + MAX_DECODED_BYTES
 _ViewHints = Callable[[str], frozenset[str] | None]
@@ -625,10 +798,30 @@ _INVISIBLE = re.compile("[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\uf
 _ESCAPES = re.compile(r"""\\(?=["'\\])|`(?=\S)|\^(?=\S)|["']""")
 
 
+_INVISIBLE_CHARS = (
+    "\u00ad\u180e\u200b\u200c\u200d\u200e\u200f"
+    "\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\ufeff"
+)
+
+
+def _normalized_unicode(text: str) -> str:
+    if not text.isascii():
+        if not unicodedata.is_normalized("NFKC", text):
+            text = unicodedata.normalize("NFKC", text)
+        if any(ch in text for ch in _INVISIBLE_CHARS):
+            text = _INVISIBLE.sub("", text)
+    return text
+
+
 def _normalized_form_always(text: str) -> str:
-    if text.isascii() and not any(ch in text for ch in ('\\', '"', "'", '`', '^')):
-        return text
-    return _ESCAPES.sub("", _INVISIBLE.sub("", unicodedata.normalize("NFKC", text)))
+    text = _normalized_unicode(text)
+    if "\\" in text or "`" in text or "^" in text:
+        return _ESCAPES.sub("", text)
+    if '"' in text:
+        text = text.replace('"', "")
+    if "'" in text:
+        text = text.replace("'", "")
+    return text
 
 
 def _normalized_form(text: str) -> str | None:
@@ -641,20 +834,114 @@ def _normalized_form(text: str) -> str | None:
     return form if form != text else None
 
 
+def _short_registered_values(text: str, deadline: float, registered_value: Callable[[str], bool]):
+    """Share decoding only within this view. Yield every original position."""
+    @lru_cache(maxsize=256)
+    def decode(token: str) -> tuple[str, int, int] | None:
+        cost = 0
+        # Check one layer beyond the budget so enqueue can reject overflow.
+        for step in range(1, MAX_DECODE_DEPTH + 2):
+            try:
+                data = base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
+                value = data.decode("utf-8")
+            except (ValueError, UnicodeDecodeError, binascii.Error):
+                break
+            cost += len(data)
+            if len(value) >= 2 and registered_value(value):
+                return value, step, cost
+            if value == token or _SHORT_BASE64.fullmatch(value) is None:
+                break
+            token = value
+        return None
+
+    for number, match in enumerate(_SHORT_BASE64.finditer(text)):
+        if number % 256 == 0 and time.monotonic() > deadline:
+            raise TimeoutError("decode deadline")
+        if result := decode(match.group()):
+            yield match.start(), *result
+
+
+def _b64_decode_utf8(token: str, *, urlsafe: bool) -> str | None:
+    if (len(token) & 3) == 1 and "=" not in token:
+        return None
+    try:
+        padded = token + _B64_PAD[len(token) & 3]
+        if urlsafe:
+            padded = padded.translate(_B64URL_TRANS)
+        data = binascii.a2b_base64(padded, strict_mode=True)
+        value = data.decode("utf-8")
+    except (ValueError, UnicodeDecodeError, binascii.Error):
+        return None
+    if len(value) >= 8 and any(char.isalnum() for char in value):
+        return value
+    return None
+
+
+def _decode_encoded_run(run: str) -> tuple[tuple[int, str], ...]:
+    """Decode all _HEX, _BASE64, and _BASE64URL hits inside one [A-Za-z0-9+/_=-]{16,} run."""
+    hits: list[tuple[int, str]] = []
+    if "=" in run:
+        for expression, hex_mode in ((_HEX, True), (_BASE64, False), (_BASE64URL, False)):
+            for sub in expression.finditer(run):
+                token = sub.group()
+                if len(token) > 262_144:
+                    raise ValueError("encoded token limit")
+                if hex_mode:
+                    try:
+                        value = bytes.fromhex(token).decode("utf-8")
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if len(value) >= 8 and any(char.isalnum() for char in value):
+                        hits.append((sub.start(), value))
+                else:
+                    value = _b64_decode_utf8(token, urlsafe=True)
+                    if value is not None:
+                        hits.append((sub.start(), value))
+        return tuple(hits)
+
+    if len(run) > 262_144:
+        raise ValueError("encoded token limit")
+    if len(run) >= 32:
+        for sub in _HEX.finditer(run):
+            try:
+                value = bytes.fromhex(sub.group()).decode("utf-8")
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if len(value) >= 8 and any(char.isalnum() for char in value):
+                hits.append((sub.start(), value))
+    has_url = ("-" in run or "_" in run)
+    if has_url:
+        if len(run) >= 17:
+            for sub in _BASE64.finditer(run):
+                value = _b64_decode_utf8(sub.group(), urlsafe=False)
+                if value is not None:
+                    hits.append((sub.start(), value))
+        value = _b64_decode_utf8(run, urlsafe=True)
+        if value is not None:
+            hits.append((0, value))
+    else:
+        value = _b64_decode_utf8(run, urlsafe=False)
+        if value is not None:
+            hits.append((0, value))
+    return tuple(hits)
+
+
 def _canonical_forms(text: str, deadline: float,
                      registered_value: Callable[[str], bool] | None = None,
                      *, view_hints: _ViewHints | None = None,
+                     quote_sources: dict[str, str] | None = None,
                      origins: dict[str, set[int]] | None = None) -> list[tuple[str, bool]]:
     """Bounded local decoding; no evaluation of code or remote resources.
 
     Scan both raw and normalized forms, including nested encodings. Known
     encodings beyond the resource/depth budget are uninspectable, not safe.
     """
-    queue = [(text, False, 0)]
+    queue: list[tuple[str, bool, int, bool]] = [(text, False, 0, False)]
     seen = {text}
     forms: list[tuple[str, bool]] = []
     consumed = 0
     retained = len(text.encode("utf-8"))
+    run_cache: dict[str, tuple[tuple[int, str], ...]] = {}
     if origins is not None:
         origins[text] = {0}
     # Existing registrations also support an unstructured vertical list
@@ -663,7 +950,8 @@ def _canonical_forms(text: str, deadline: float,
                 re.fullmatch(r"[A-Za-z0-9+/]{4,256}={0,2}(?:\r?\n[A-Za-z0-9+/]{4,256}={0,2})+", text))
 
     def enqueue(value: str, decoded: bool, depth: int, *, charge: bool = True,
-                decoded_bytes: int | None = None, offset: int | None = None) -> None:
+                decoded_bytes: int | None = None, offset: int | None = None,
+                is_norm: bool = False) -> None:
         nonlocal consumed, retained, boundaries
         if origins is not None:
             if offset is not None and not vertical:
@@ -689,7 +977,7 @@ def _canonical_forms(text: str, deadline: float,
             if consumed > MAX_DECODED_BYTES:
                 raise ValueError("decoded content limit")
         seen.add(value)
-        queue.append((value, decoded, depth))
+        queue.append((value, decoded, depth, is_norm))
 
     def escape_cost(pattern: re.Pattern, value: str) -> int:
         # Unchanged plaintext is not decoded expansion. Count transformed
@@ -703,72 +991,55 @@ def _canonical_forms(text: str, deadline: float,
                 raise ValueError("decoded content limit")
         return cost
 
-    for form, was_decoded, depth in queue:
+    for form, was_decoded, depth, is_norm in queue:
         boundaries = None
         if time.monotonic() > deadline:
             raise TimeoutError("decode deadline")
         forms.append((form, was_decoded))
-        normalized = _normalized_form(form)
-        if normalized is not None:
-            enqueue(normalized, was_decoded, depth, charge=False)
-        if _PERCENT_ESCAPE.search(form):
+        # _normalized_form_always is idempotent whenever no backslash remains.
+        if not (is_norm and "\\" not in form):
+            normalized = _normalized_form(form)
+            if normalized is not None:
+                if quote_sources is not None and ('"' in form or "'" in form):
+                    quote_sources[normalized] = form
+                enqueue(normalized, was_decoded, depth, charge=False, is_norm=True)
+        if "%" in form and _PERCENT_ESCAPE.search(form):
             cost = escape_cost(_PERCENT_ESCAPE, form)
             # Invalid bytes in an unrelated URL field must not suppress valid
             # encoded credentials elsewhere. This is an additional inspection
             # view only: the original bytes are retained and never rewritten.
             value = unquote(form, encoding="utf-8", errors="replace")
             enqueue(value, True, depth + 1, decoded_bytes=cost)
-        if _CHAR_ESCAPE.search(form):
+        if "&" in form and _HTML_ENTITY.search(form):
+            cost = escape_cost(_HTML_ENTITY, form)
+            value = _HTML_ENTITY.sub(lambda m: html.unescape(m.group()), form)
+            enqueue(value, True, depth + 1, decoded_bytes=cost)
+        if "\\" in form and _CHAR_ESCAPE.search(form):
             def char_value(match: re.Match) -> str:
                 codepoint = int(match.group(1) or match.group(2), 16)
                 return match.group() if 0xD800 <= codepoint <= 0xDFFF else chr(codepoint)
             cost = escape_cost(_CHAR_ESCAPE, form)
             enqueue(_CHAR_ESCAPE.sub(char_value, form), True, depth + 1, decoded_bytes=cost)
         hints = view_hints(form) if view_hints else None
-        decoders = ((_HEX, True), (_BASE64, False), (_BASE64URL, False))
-        if hints is not None and _LONG_TOKEN not in hints:
-            decoders = ()
-        for expression, hex_mode in decoders:
-            for number, match in enumerate(expression.finditer(form)):
+        if hints is None or _LONG_TOKEN in hints:
+            for number, match in enumerate(_ENCODED_RUN.finditer(form)):
                 if number % 256 == 0 and time.monotonic() > deadline:
                     raise TimeoutError("decode deadline")
-                token = match.group()
-                if len(token) > 262_144:
-                    raise ValueError("encoded token limit")
-                try:
-                    data = (bytes.fromhex(token) if hex_mode else base64.b64decode(
-                        token + "=" * (-len(token) % 4), altchars=b"-_", validate=True))
-                    value = data.decode("utf-8")
-                except (ValueError, UnicodeDecodeError, binascii.Error):
-                    continue
-                if len(value) >= 8 and any(char.isalnum() for char in value):
-                    enqueue(value, True, depth + 1, offset=match.start())
+                run = match.group()
+                cached = run_cache.get(run)
+                if cached is None:
+                    cached = _decode_encoded_run(run)
+                    if len(run) <= 256 and len(run_cache) < 32_768:
+                        run_cache[run] = cached
+                if cached:
+                    base = match.start()
+                    for rel_offset, value in cached:
+                        enqueue(value, True, depth + 1, offset=base + rel_offset)
         if registered_value is not None:
-            # Short base64 overlaps ordinary words. Only retain a short
-            # decoding if its complete value, possibly after further short
-            # base64 layers, matches an enrolled EDM field. Intermediate
-            # values need not themselves be registered. Probe one layer past
-            # the limit so a known registered value cannot silently disappear
-            # at the budget boundary; enqueue enforces the actual depth.
-            # It still takes TWO distinct fields of one record to corroborate.
-            for number, match in enumerate(_SHORT_BASE64.finditer(form)):
-                if number % 256 == 0 and time.monotonic() > deadline:
-                    raise TimeoutError("decode deadline")
-                token = match.group()
-                decoded_cost = 0
-                for step in range(1, MAX_DECODE_DEPTH + 2):
-                    try:
-                        data = base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
-                        value = data.decode("utf-8")
-                    except (ValueError, UnicodeDecodeError, binascii.Error):
-                        break
-                    decoded_cost += len(data)
-                    if len(value) >= 2 and registered_value(value):
-                        enqueue(value, True, depth + step, decoded_bytes=decoded_cost, offset=match.start())
-                        break
-                    if value == token or _SHORT_BASE64.fullmatch(value) is None:
-                        break
-                    token = value
+            # Short base64 overlaps ordinary words. Only retain decodings
+            # that match an enrolled EDM field, preserving each row's origin.
+            for offset, value, step, cost in _short_registered_values(form, deadline, registered_value):
+                enqueue(value, True, depth + step, decoded_bytes=cost, offset=offset)
     return forms
 
 
@@ -784,12 +1055,12 @@ _LITERAL_WITNESSES = {
 }
 # The fine-grained github_pat_ form does not contain the classic "gh" prefix.
 # Both alternatives also occur in the supported literal-concatenation grammar.
-_GITHUB_PREFIX_WITNESSES = ("gh", "github_pat_")
+_GITHUB_PREFIX_WITNESSES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_")
 _DIGIT_WITNESS_RULES = {"CN_PHONE", "CN_PASSPORT", "CN_ID", "PAYMENT_CARD"}
 _DIGIT_WITNESS = re.compile(r"\d(?:[ -]?\d){5}")
 _LONG_TOKEN = "long_encoding_or_entropy_token"
 _LONG_TOKEN_WITNESS = re.compile(r"[A-Za-z0-9+/=_-]{16}")
-_WITNESS_RULES = set(_LITERAL_WITNESSES) | _DIGIT_WITNESS_RULES | {
+_WITNESS_RULES = set(_LITERAL_WITNESSES) | set(_CONTEXT_WITNESSES) | _DIGIT_WITNESS_RULES | {
     "CN_NAME", "ASSIGNED_SECRET", "BEARER_TOKEN", "GITHUB_TOKEN"}
 _WITNESS_BLOCK = 64 * 1024
 _WITNESS_OVERLAP = max(16, max(map(len, _LITERAL_WITNESSES.values()))) - 1
@@ -807,7 +1078,10 @@ def _block_witnesses(block: str) -> frozenset[str]:
         possible.add("CN_NAME")
     if ":" in block or "=" in block:
         possible.add(_ASSIGN_DELIM)
-    lowered = block.casefold()
+    lowered = block.lower()
+    for rule, words in _CONTEXT_WITNESSES.items():
+        if any(word in lowered for word in words):
+            possible.add(rule)
     if any(kw in lowered for kw in _ASSIGN_KEYWORDS):
         possible.add(_ASSIGN_KEYWORD)
     if _ASSIGN_DELIM in possible and _ASSIGN_KEYWORD in possible:
@@ -823,22 +1097,248 @@ def _long_view_hints(deadline: float) -> _ViewHints:
     Overlap covers every bounded witness. A supported transform or matching
     rule with a witness anywhere still inspects the whole view.
     """
+    # Share syntax checks across identical blocks in raw/decoded views.
+    # The cache (including its text keys) lives only for this inspection.
     block_hints = lru_cache(maxsize=64)(_block_witnesses)
 
     @lru_cache(maxsize=16)
     def hints(form: str) -> frozenset[str] | None:
         if len(form) < _WITNESS_BLOCK:
             return None
-        possible = set()
+        possible: set[str] = set()
         for offset in range(0, len(form), _WITNESS_BLOCK):
             if time.monotonic() > deadline:
                 raise TimeoutError("rule prefilter deadline")
             possible.update(block_hints(form[offset:offset + _WITNESS_BLOCK + _WITNESS_OVERLAP]))
+            if _LONG_TOKEN in possible and _WITNESS_RULES <= possible:
+                break
         if _ASSIGN_DELIM in possible and _ASSIGN_KEYWORD in possible:
             possible.add("ASSIGNED_SECRET")
         return frozenset(possible)
 
     return hints
+
+
+_FAST_CN_PHONE = re.compile(r"1[3-9]\d{9}")
+_FAST_CN_ID = re.compile(r"\d{17}[\dXx]")
+_FAST_CN_PASSPORT = re.compile(r"[EG]\d{8}")
+_FAST_US_SSN_TAIL = re.compile(r"-\d{2}-\d{4}")
+_FAST_PAYMENT_CARD = re.compile(r"\d(?:[ -]?\d){12,}")
+_EMAIL_WORD_CHAR = re.compile(r"[\w.+-]")
+_EMAIL_DOM_CHAR = re.compile(r"[\w.-]")
+_BENIGN_PREFIXES = frozenset("*xX•$<pPrR")
+_UNVERIFIED_CONTEXT_RULES = frozenset(("CN_ID", "PAYMENT_CARD"))
+
+
+def _is_ascii_alnum(ch: str) -> bool:
+    code = ord(ch)
+    return (48 <= code <= 57) or (65 <= code <= 90) or (97 <= code <= 122)
+
+
+def _merge_windows(windows: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if len(windows) <= 1:
+        return windows
+    windows.sort()
+    merged = [windows[0]]
+    for start, end in windows[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _iter_anchored_windows(pattern: re.Pattern, form: str, windows: list[tuple[int, int]]):
+    for start, end in _merge_windows(windows):
+        yield from pattern.finditer(form, start, end)
+
+
+def _iter_rule_matches(
+    rule_id: str,
+    pattern: re.Pattern,
+    form: str,
+    *,
+    digit_runs: list[re.Match] | None = None,
+    deadline: float = float("inf"),
+    continued_line: bool = False,
+):
+    """Exact match iterator using literal anchors and prefix-fast patterns.
+
+    Returns the exact same re.Match spans and groups as pattern.finditer(form)
+    without leading-lookbehind or unanchored-prefix regex backtracking.
+    """
+    n = len(form)
+    if rule_id in _CONTEXT_WITNESSES:
+        # Both expressions are bounded to <192 characters, including their
+        # last word boundary. Match on the original view to retain lookbehinds
+        # and exact offsets even when a lowercased block changes length.
+        size = 16 * 1024
+        for start in range(0, n, size):
+            if time.monotonic() > deadline:
+                raise TimeoutError("rules deadline")
+            end = min(start + size + 192, n)
+            block = form[start:end].lower()
+            if any(word in block for word in _CONTEXT_WITNESSES[rule_id]):
+                for match in pattern.finditer(form, start, end):
+                    if match.start() >= start + size:
+                        break
+                    # The bounded overlap may start in a multi-MiB line. Its
+                    # first token was already inspected with its real prefix.
+                    if continued_line and match.start() == 0:
+                        continue
+                    if rule_id == "PROMPT_INJECTION" and not _is_instruction(form, match.start(), continued_line):
+                        continue
+                    yield match
+        return
+    if rule_id == "CN_PHONE":
+        for match in _FAST_CN_PHONE.finditer(form):
+            s, e = match.start(), match.end()
+            if (s == 0 or not form[s - 1].isdecimal()) and (e == n or not form[e].isdecimal()):
+                yield match
+        return
+    if rule_id == "CN_ID":
+        if digit_runs is not None:
+            for run in digit_runs:
+                rs, re_end = run.start(), min(n, run.end() + 1)
+                if re_end - rs < 18:
+                    continue
+                for match in _FAST_CN_ID.finditer(form, rs, re_end):
+                    s, e = match.start(), match.end()
+                    if s > 0 and form[s - 1].isdecimal():
+                        continue
+                    if s >= 2 and form[s - 1] == "." and form[s - 2].isdecimal():
+                        continue
+                    if e < n and _is_ascii_alnum(form[e]):
+                        continue
+                    yield match
+            return
+        for match in _FAST_CN_ID.finditer(form):
+            s, e = match.start(), match.end()
+            if s > 0 and form[s - 1].isdecimal():
+                continue
+            if s >= 2 and form[s - 1] == "." and form[s - 2].isdecimal():
+                continue
+            if e < n and _is_ascii_alnum(form[e]):
+                continue
+            yield match
+        return
+    if rule_id == "CN_PASSPORT":
+        for match in _FAST_CN_PASSPORT.finditer(form):
+            s, e = match.start(), match.end()
+            if (s == 0 or not _is_ascii_alnum(form[s - 1])) and (e == n or not _is_ascii_alnum(form[e])):
+                yield match
+        return
+    if rule_id == "US_SSN":
+        # Anchoring on literal '-' lets CPython memchr skip non-hyphen bytes.
+        for tail in _FAST_US_SSN_TAIL.finditer(form):
+            s = tail.start() - 3
+            e = tail.end()
+            if s < 0 or not (form[s].isdecimal() and form[s + 1].isdecimal() and form[s + 2].isdecimal()):
+                continue
+            if (s == 0 or not form[s - 1].isdecimal()) and (e == n or not form[e].isdecimal()):
+                hit = pattern.match(form, s, e)
+                if hit is not None:
+                    yield hit
+        return
+    if rule_id == "PAYMENT_CARD":
+        source = digit_runs if digit_runs is not None else _FAST_PAYMENT_CARD.finditer(form)
+        for match in source:
+            s, e = match.start(), match.end()
+            if s > 0 and form[s - 1].isdecimal():
+                continue
+            if s >= 2 and form[s - 1] == "." and form[s - 2].isdecimal():
+                continue
+            raw = match.group()
+            if raw.isascii() and raw.isdigit():
+                digits = len(raw)
+            else:
+                digits = sum(1 for ch in raw if ch.isdecimal())
+            if digits <= 19:
+                yield match
+            else:
+                yield from pattern.finditer(form, s, min(n, e + 1))
+        return
+    if rule_id == "EMAIL":
+        windows: list[tuple[int, int]] = []
+        pos = form.find("@")
+        while pos >= 0:
+            s = pos
+            while s > 0:
+                ch = form[s - 1]
+                if ch.isascii():
+                    if _is_ascii_alnum(ch) or ch in "_.+-":
+                        s -= 1
+                        continue
+                    break
+                if ch.isalnum() or _EMAIL_WORD_CHAR.match(form, s - 1):
+                    s -= 1
+                    continue
+                break
+            e = pos + 1
+            while e < n:
+                ch = form[e]
+                if ch.isascii():
+                    if _is_ascii_alnum(ch) or ch in "_.-":
+                        e += 1
+                        continue
+                    break
+                if ch.isalnum() or _EMAIL_DOM_CHAR.match(form, e):
+                    e += 1
+                    continue
+                break
+            if s < pos and e > pos + 1:
+                windows.append((s, e))
+            pos = form.find("@", pos + 1)
+        if windows:
+            yield from _iter_anchored_windows(pattern, form, windows)
+        return
+    if rule_id == "CN_ADDRESS":
+        windows = []
+        pos = form.find("市")
+        while pos >= 0:
+            s = max(0, pos - 22)
+            e = min(n, pos + 80)
+            while e < n and (form[e].isdecimal() or form[e].isspace() or form[e] in "号弄栋幢室单元"):
+                e += 1
+            windows.append((s, e))
+            pos = form.find("市", pos + 1)
+        if windows:
+            yield from _iter_anchored_windows(pattern, form, windows)
+        return
+    if rule_id == "URL_PASSWORD":
+        windows = []
+        pos = form.find("://")
+        while pos >= 0:
+            s = max(0, pos - 24)
+            e = min(n, pos + 256)
+            while e < n and not form[e].isspace() and form[e] not in "'\"":
+                e += 1
+            windows.append((s, e))
+            pos = form.find("://", pos + 3)
+        if windows:
+            yield from _iter_anchored_windows(pattern, form, windows)
+        return
+    if rule_id == "ASSIGNED_SECRET":
+        lowered = form.lower() if form.isascii() else form.casefold()
+        if len(lowered) != n:
+            yield from pattern.finditer(form)
+            return
+        windows = []
+        for kw in _ASSIGN_KEYWORDS:
+            pos = lowered.find(kw)
+            while pos >= 0:
+                s = max(0, pos - 64)
+                e = min(n, pos + len(kw) + 128)
+                while e < n and (form[e].isspace() or form[e] in "=:'\"+/_.-" or form[e].isalnum()):
+                    e += 1
+                windows.append((s, e))
+                pos = lowered.find(kw, pos + len(kw))
+        if windows:
+            yield from _iter_anchored_windows(pattern, form, windows)
+        return
+    yield from pattern.finditer(form)
 
 
 def _rules(
@@ -848,6 +1348,8 @@ def _rules(
     view_hints: _ViewHints | None = None,
     rule_subset: frozenset[str] | None = None,
     span_bounds: tuple[int, int] | None = None,
+    quote_sources: dict[str, str] | None = None,
+    continued_line: bool = False,
 ) -> list[_Finding]:
     results = []
     if view_hints is None:
@@ -858,13 +1360,28 @@ def _rules(
         # Necessary syntax only, never a semantic allowlist. Avoid repeatedly
         # running broad patterns over long benign prose with no such syntax.
         has_digits = possible is not None or re.search(r"\d", form) is not None
+        shared_digit_runs: list[re.Match] | None = None
+        share_card_id = (
+            has_digits
+            and (possible is None or ("CN_ID" in possible and "PAYMENT_CARD" in possible))
+            and (rule_subset is None or ("CN_ID" in rule_subset and "PAYMENT_CARD" in rule_subset))
+        )
         for rule_id, category, pattern, base, context, validator in _RULES:
             if rule_subset is not None and rule_id not in rule_subset:
                 continue
             if time.monotonic() > deadline:
                 raise TimeoutError("rules deadline")
-            if possible is not None and rule_id in _WITNESS_RULES and rule_id not in possible:
-                continue
+            if possible is not None:
+                if rule_id in _WITNESS_RULES and rule_id not in possible:
+                    continue
+            else:
+                literal = _LITERAL_WITNESSES.get(rule_id)
+                if literal is not None and literal not in form:
+                    continue
+                if rule_id == "GITHUB_TOKEN" and not any(p in form for p in _GITHUB_PREFIX_WITNESSES):
+                    continue
+                if rule_id == "CN_NAME" and form.isascii():
+                    continue
             if (rule_id in {"US_SSN", "CN_ID", "PAYMENT_CARD", "CN_PASSPORT", "CN_PHONE", "CN_ADDRESS"}
                     and not has_digits):
                 continue
@@ -873,16 +1390,50 @@ def _rules(
                     or (rule_id == "URL_PASSWORD" and "://" not in form)
                     or (rule_id == "CN_ADDRESS" and "市" not in form)):
                 continue
-            for number, match in enumerate(pattern.finditer(form)):
+            if share_card_id and rule_id in {"CN_ID", "PAYMENT_CARD"} and shared_digit_runs is None:
+                shared_digit_runs = list(_FAST_PAYMENT_CARD.finditer(form))
+            has_unverified_fallback = rule_id in _UNVERIFIED_CONTEXT_RULES
+            # Removing quotes for credential detection can turn a code literal
+            # into a standalone label. Keep width folding and zero-width cleanup.
+            match_form = form
+            if rule_id == "CONFIDENTIAL_DECLARATION" and quote_sources and form in quote_sources:
+                match_form = _normalized_unicode(quote_sources[form])
+                if match_form == quote_sources[form]:
+                    continue  # already inspected in the original view
+            for number, match in enumerate(
+                _iter_rule_matches(
+                    rule_id,
+                    pattern,
+                    match_form,
+                    digit_runs=shared_digit_runs if rule_id in {"CN_ID", "PAYMENT_CARD"} else None,
+                    deadline=deadline,
+                    continued_line=continued_line and not decoded,
+                )
+            ):
                 if number % 1024 == 0 and time.monotonic() > deadline:
                     raise TimeoutError("rules deadline")
+                # These fixed-weight rules never score by frequency. Retain
+                # only the offsets the report can use, even for repeated labels.
+                if number >= 32 and rule_id in _CONTEXT_WITNESSES:
+                    break
                 if span_bounds is not None and not (span_bounds[0] <= match.start() < span_bounds[1]):
                     continue
                 value = match.group(match.lastindex or 0)
-                if _BENIGN.fullmatch(value.strip()) or value in _PUBLIC_CREDENTIAL_EXAMPLES:
+                stripped_val = value.strip()
+                if stripped_val and stripped_val[0] in _BENIGN_PREFIXES and _BENIGN.fullmatch(stripped_val):
                     continue
+                if value in _PUBLIC_CREDENTIAL_EXAMPLES:
+                    continue
+                validated = None
+                if validator and not has_unverified_fallback:
+                    if not validator(match.group(0).strip()):
+                        continue
+                    validated = True
                 left, right = max(0, match.start() - 32), match.end() + 32
-                scope = {}
+                span_start = match.start()
+                while span_start < match.end() and match_form[span_start] in ("\r", "\n"):
+                    span_start += 1
+                scope: dict = {"span": (span_start, match.end())} if view == 0 else {}
                 if category == "PII":
                     if boundaries is None:
                         boundaries = _breaks(form, deadline)
@@ -891,13 +1442,15 @@ def _rules(
                         left = max(left, boundaries[row - 1])
                     if row < len(boundaries):
                         right = min(right, boundaries[row])
-                    scope = {"record": (view, row), "span": match.span()}
-                neighborhood = form[left:right].casefold()
-                contextual = any(keyword in neighborhood for keyword in context)
-                if validator and not validator(match.group(0).strip()):
+                    scope["record"] = (view, row)
+                contextual = False
+                if context:
+                    neighborhood = form[left:right].lower()
+                    contextual = any(keyword in neighborhood for keyword in context)
+                if validator and validated is None and not validator(match.group(0).strip()):
                     # Synthetic data and OCR often contain invalid check digits. A
-                    # labeled, well-shaped value still merits a denied REVIEW.
-                    if contextual and rule_id in {"CN_ID", "PAYMENT_CARD"}:
+                    # labeled, well-shaped value still warrants a block.
+                    if contextual and has_unverified_fallback:
                         results.append(_Finding(category, rule_id + "_CONTEXT_UNVERIFIED", 0.55, **scope))
                     continue
                 score = base + (0.20 if contextual else 0)
@@ -975,6 +1528,14 @@ _ENTROPY_CONTEXT_RE = re.compile(
              else re.escape(word) for word in _ENTROPY_CONTEXT))
 
 
+_HEX_CHECKSUM = re.compile(r"[a-fA-F0-9]{32,128}")
+_HAS_ASCII_ALPHA = re.compile(r"[A-Za-z]")
+_HAS_ASCII_DIGIT = re.compile(r"[0-9]")
+_BOUND_LABEL_GAP = re.compile(
+    r'''[ \t]*(?:\([^\r\n()]{1,24}\)[ \t]*)?[:：=]?[ \t"']*(?:\r?\n)?[ \t"']*'''
+)
+
+
 def _entropy_layer(
     forms: list[tuple[str, bool]],
     deadline: float,
@@ -990,6 +1551,8 @@ def _entropy_layer(
     """
     findings = []
     seen = set()
+    non_entropy: set[str] = set()
+    high_entropy: set[str] = set()
     for form, decoded in forms:
         hints = view_hints(form) if view_hints else None
         if hints is not None and _LONG_TOKEN not in hints:
@@ -1000,50 +1563,58 @@ def _entropy_layer(
             if span_bounds is not None and not (span_bounds[0] <= match.start() < span_bounds[1]):
                 continue
             token = match.group()
-            if token in _PUBLIC_CREDENTIAL_EXAMPLES:
+            if token in non_entropy:
                 continue
-            if re.fullmatch(r"[a-fA-F0-9]{32,128}", token):
-                continue  # Common checksums, handled by rules if context identifies a secret.
-            if not (any(char.isalpha() for char in token) and any(char.isdigit() for char in token)):
-                continue
-            if _entropy(token) >= 3.6:
-                # The candidate cannot supply its own credential context.
-                # Claude workspace slugs may themselves contain "token".
-                # Context belongs to the same line/value, not a neighbouring
-                # log entry or a question about a tokenizer on the next line.
-                full_left = form[max(0, match.start() - 64):match.start()].casefold()
-                left = full_left.split("\n")[-1]
-                right = form[match.end():match.end() + 32].casefold().split("\n")[0]
-                # A label can introduce its own value on the following line.
-                # Require only delimiters/whitespace after the label, so an
-                # unrelated request ID does not borrow another log's context.
-                bound_label = any(re.fullmatch(
-                                      r'''[ \t]*(?:\([^\r\n()]{1,24}\)[ \t]*)?[:：=]?[ \t"']*(?:\r?\n)?[ \t"']*''',
-                                      full_left[hit.end():])
-                                  for hit in _ENTROPY_CONTEXT_RE.finditer(full_left))
-                # A path (`tokenizer/a1b2/...`, three or more separators) or a
-                # run longer than the 256-character window is a file name or an
-                # encoded blob, not a credential; the context word does not
-                # promote it. It is still recorded as uncorroborated entropy.
-                context = (token.count("/") < 3 and match.end() - match.start() < 256
-                           and not form[match.end():match.end() + 1].isalnum()
-                           and (_ENTROPY_CONTEXT_RE.search(left) is not None
-                                or _ENTROPY_CONTEXT_RE.search(right) is not None
-                                or bound_label))
-                key = (token, bool(context), decoded)
-                if key in seen:
+            if token not in high_entropy:
+                if (
+                    token in _PUBLIC_CREDENTIAL_EXAMPLES
+                    or _HEX_CHECKSUM.fullmatch(token) is not None
+                    or _HAS_ASCII_ALPHA.search(token) is None
+                    or _HAS_ASCII_DIGIT.search(token) is None
+                    or _entropy(token) < 3.6
+                ):
+                    if len(non_entropy) < 32_768:
+                        non_entropy.add(token)
                     continue
-                seen.add(key)
-                if len(seen) > 65_536:
-                    raise ValueError("entropy token limit")
-                # Uncorroborated high entropy is reported under its own rule ID.
-                # Commit SHAs, package hashes and opaque identifiers all look
-                # like this, so a deployment decides whether that alone denies.
-                suffix = "_DECODED" if decoded else ""
-                findings.append(
-                    _Finding("SECRET", "ENTROPY_TOKEN_CONTEXT" + suffix, 0.83)
-                    if context else
-                    _Finding("SECRET", "ENTROPY_TOKEN" + suffix, 0.60))
+                if len(high_entropy) < 32_768:
+                    high_entropy.add(token)
+            # The candidate cannot supply its own credential context.
+            # Claude workspace slugs may themselves contain "token".
+            # Context belongs to the same line/value, not a neighbouring
+            # log entry or a question about a tokenizer on the next line.
+            full_left = form[max(0, match.start() - 64):match.start()].casefold()
+            left = full_left.split("\n")[-1]
+            right = form[match.end():match.end() + 32].casefold().split("\n")[0]
+            # A label can introduce its own value on the following line.
+            # Require only delimiters/whitespace after the label, so an
+            # unrelated request ID does not borrow another log's context.
+            bound_label = any(
+                _BOUND_LABEL_GAP.fullmatch(full_left[hit.end():])
+                for hit in _ENTROPY_CONTEXT_RE.finditer(full_left)
+            )
+            # A path (`tokenizer/a1b2/...`, three or more separators) or a
+            # run longer than the 256-character window is a file name or an
+            # encoded blob, not a credential; the context word does not
+            # promote it. It is still recorded as uncorroborated entropy.
+            context = (token.count("/") < 3 and match.end() - match.start() < 256
+                       and not form[match.end():match.end() + 1].isalnum()
+                       and (_ENTROPY_CONTEXT_RE.search(left) is not None
+                            or _ENTROPY_CONTEXT_RE.search(right) is not None
+                            or bound_label))
+            key = (token, bool(context), decoded)
+            if key in seen:
+                continue
+            seen.add(key)
+            if len(seen) > 65_536:
+                raise ValueError("entropy token limit")
+            # Uncorroborated high entropy is reported under its own rule ID.
+            # Commit SHAs, package hashes and opaque identifiers all look
+            # like this, so a deployment decides whether that alone denies.
+            suffix = "_DECODED" if decoded else ""
+            findings.append(
+                _Finding("SECRET", "ENTROPY_TOKEN_CONTEXT" + suffix, 0.83)
+                if context else
+                _Finding("SECRET", "ENTROPY_TOKEN" + suffix, 0.60))
     return findings
 
 
@@ -1060,15 +1631,38 @@ def _code_layer(text: str, deadline: float) -> list[_Finding]:
     if time.monotonic() > deadline:
         raise TimeoutError("code deadline")
     nonempty_lines = 0
-    for line in StringIO(text):
-        nonempty_lines += bool(line.strip())
-        if nonempty_lines >= 2:
+    pos = 0
+    n = len(text)
+    while pos < n:
+        nl = text.find("\n", pos)
+        end = n if nl < 0 else nl
+        if text[pos:end].strip():
+            nonempty_lines += 1
+            if nonempty_lines >= 2:
+                break
+        if nl < 0:
             break
+        pos = nl + 1
     if nonempty_lines < 2:
         return []
-    signals = sum(bool(pattern.search(text)) for pattern in _CODE_SIGNALS)
+    last_idx = n - 1
+    while last_idx >= 0 and text[last_idx].isspace():
+        last_idx -= 1
+    signals = int(last_idx >= 0 and text[last_idx] in ";{}")
+    signals += int("#include" in text or "#define" in text)
+    signals += int("=>" in text or "::" in text or "->" in text)
+    if "(" in text and _CODE_SIGNALS[4].search(text):
+        signals += 1
+    if signals == 0:
+        return []
+    if _CODE_SIGNALS[0].search(text):
+        signals += 1
+    if signals < 2:
+        return []
+    if signals >= 4:
+        return _code_findings(signals, 0, n)
     symbol_count = sum(text.count(char) for char in "{}();=<>")
-    return _code_findings(signals, symbol_count, len(text))
+    return _code_findings(signals, symbol_count, n)
 
 
 def _has_decode_transform(
@@ -1077,44 +1671,70 @@ def _has_decode_transform(
     registered_value: Callable[[str], bool] | None,
 ) -> bool:
     """Return True if any view triggers decoding beyond plain NFKC/escape folding."""
+    run_cache: dict[str, tuple[tuple[int, str], ...]] = {}
     for value in values:
         if time.monotonic() > deadline:
             raise TimeoutError("decode precheck deadline")
-        if _PERCENT_ESCAPE.search(value) or _CHAR_ESCAPE.search(value):
+        if (
+            ("%" in value and _PERCENT_ESCAPE.search(value))
+            or ("\\" in value and _CHAR_ESCAPE.search(value))
+            or ("&" in value and _HTML_ENTITY.search(value))
+        ):
             return True
         if _LONG_TOKEN_WITNESS.search(value):
-            for expression, hex_mode in ((_HEX, True), (_BASE64, False), (_BASE64URL, False)):
-                for number, match in enumerate(expression.finditer(value)):
-                    if number % 256 == 0 and time.monotonic() > deadline:
-                        raise TimeoutError("decode precheck deadline")
-                    token = match.group()
-                    if len(token) > 262_144:
-                        return True
-                    try:
-                        data = (bytes.fromhex(token) if hex_mode else base64.b64decode(
-                            token + "=" * (-len(token) % 4), altchars=b"-_", validate=True))
-                        decoded = data.decode("utf-8")
-                    except (ValueError, UnicodeDecodeError, binascii.Error):
-                        continue
-                    if len(decoded) >= 8 and any(char.isalnum() for char in decoded):
-                        return True
-        if registered_value is not None:
-            for number, match in enumerate(_SHORT_BASE64.finditer(value)):
+            for number, match in enumerate(_ENCODED_RUN.finditer(value)):
                 if number % 256 == 0 and time.monotonic() > deadline:
                     raise TimeoutError("decode precheck deadline")
-                token = match.group()
-                for _step in range(1, MAX_DECODE_DEPTH + 2):
+                run = match.group()
+                cached = run_cache.get(run)
+                if cached is None:
                     try:
-                        data = base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
-                        decoded = data.decode("utf-8")
-                    except (ValueError, UnicodeDecodeError, binascii.Error):
-                        break
-                    if len(decoded) >= 2 and registered_value(decoded):
+                        cached = _decode_encoded_run(run)
+                    except ValueError:
                         return True
-                    if decoded == token or _SHORT_BASE64.fullmatch(decoded) is None:
-                        break
-                    token = decoded
+                    if len(run) <= 256 and len(run_cache) < 32_768:
+                        run_cache[run] = cached
+                if cached:
+                    return True
+        if registered_value is not None and next(_short_registered_values(value, deadline, registered_value), None):
+            return True
     return False
+
+
+def _resolve_match_locations(
+    spans: list[tuple[int, int, str]],
+    offsets: Iterable[int],
+    text: str,
+    *,
+    fallback_view: str | None = None,
+    limit: int = 16,
+) -> list[str]:
+    """Map character offsets to sanitized container coordinates (never matched content)."""
+    starts = [start for start, _, _ in spans]
+    locations: list[str] = []
+    seen: set[str] = set()
+    for offset in offsets:
+        if not isinstance(offset, int) or offset < 0:
+            continue
+        label = ""
+        if starts:
+            idx = bisect_right(starts, offset) - 1
+            if 0 <= idx < len(spans):
+                s, e, candidate = spans[idx]
+                if s <= offset <= e:
+                    label = candidate
+        if label == "text:body" or not label:
+            line = text.count("\n", 0, min(offset, len(text))) + 1
+            label = f"text:line={line}"
+        label = label[:160]
+        if label not in seen:
+            seen.add(label)
+            locations.append(label)
+            if len(locations) >= limit:
+                break
+    if not locations and fallback_view:
+        locations.append(f"{fallback_view}:body")
+    return locations
 
 
 class ContentDLPEngine:
@@ -1129,6 +1749,8 @@ class ContentDLPEngine:
         window_cache: WindowEvidenceCache | None = None,
         semantic_runtime: SemanticRuntime | None = None,
         window_target_chars: int = 32 * 1024,
+        ocr_mode: str = "off",
+        isolated_file_worker: bool = False,
     ):
         self.index = index
         self.edm_index = edm_index
@@ -1136,6 +1758,40 @@ class ContentDLPEngine:
         self.window_cache = window_cache
         self.semantic_runtime = semantic_runtime
         self.window_target_chars = window_target_chars
+        self.ocr_mode = ocr_mode
+        self.isolated_file_worker = bool(isolated_file_worker)
+        self._lazy_ocr = None
+        self._file_worker = None
+
+    def close(self) -> None:
+        worker = self._file_worker
+        self._file_worker = None
+        if worker is not None:
+            worker.close()
+
+    def _default_ocr(self):
+        if self.ocr_mode == "off":
+            return None
+        if self._lazy_ocr is None:
+            from .local_ocr import build_ocr
+            self._lazy_ocr = build_ocr(self.ocr_mode)
+        return self._lazy_ocr
+
+    def _can_use_isolated_worker(self, ocr) -> bool:
+        return (
+            self.isolated_file_worker
+            and ocr is None
+            and self.index is None
+            and self.edm_index is None
+            and self.content_index is None
+            and self.semantic_runtime is None
+        )
+
+    def _ensure_file_worker(self):
+        if self._file_worker is None:
+            from .file_worker import IsolatedFileInspector
+            self._file_worker = IsolatedFileInspector(ocr_mode=self.ocr_mode)
+        return self._file_worker
 
     def pin_semantic_snapshot(self) -> str | None:
         """Pin one immutable semantic snapshot ID for the duration of a request."""
@@ -1319,13 +1975,22 @@ class ContentDLPEngine:
         *,
         semantic_snapshot_id: str | None,
         timings: dict[str, float | int | str] | None,
+        precheck=None,
     ) -> list[_Finding]:
-        if self.semantic_runtime is None:
-            return []
-        outcome = self.semantic_runtime.inspect_text(
-            text, deadline=deadline, snapshot_id=semantic_snapshot_id
-        )
+        runtime = self.semantic_runtime
+        if runtime is None or runtime.mode != "enforce":
+            raise RuntimeError("required semantic runtime unavailable")
+        if precheck is None:
+            outcome = runtime.inspect_text(
+                text, deadline=deadline, snapshot_id=semantic_snapshot_id
+            )
+        else:
+            outcome = precheck.result(timeout=max(0, deadline - time.monotonic()))
+        if self.semantic_runtime is not runtime or runtime.mode != "enforce":
+            raise RuntimeError("semantic runtime changed during inspection")
         if timings is not None:
+            timings["semantic_precheck"] = int(precheck is not None)
+            timings["semantic_chunks_incremental"] = getattr(outcome, "chunks_incremental", 0)
             timings["semantic_ms"] = outcome.elapsed_ms
             timings["semantic_status"] = outcome.status
             timings["semantic_chunks_total"] = outcome.chunks_total
@@ -1335,16 +2000,18 @@ class ContentDLPEngine:
             if outcome.snapshot_id:
                 timings["semantic_snapshot_id"] = outcome.snapshot_id
 
-        if self.semantic_runtime.mode == "enforce":
-            if not outcome.complete:
-                if outcome.status == "timeout":
-                    raise TimeoutError(outcome.error or "semantic inspection timeout")
-                raise RuntimeError(outcome.error or f"semantic inspection incomplete: {outcome.status}")
+        if not outcome.complete:
+            if outcome.status == "timeout":
+                raise TimeoutError(outcome.error or "semantic inspection timeout")
+            raise RuntimeError(outcome.error or f"semantic inspection incomplete: {outcome.status}")
+        if text.strip() and (not outcome.chunks_total or
+                             (semantic_snapshot_id and outcome.snapshot_id != semantic_snapshot_id)):
+            raise ValueError("missing semantic coverage or snapshot mismatch")
 
         findings: list[_Finding] = []
         for match in outcome.matches:
             if match.classification == "SEMANTIC_CORROBORATED":
-                if self.semantic_runtime.scope_enforced(match.scope):
+                if runtime.scope_enforced(match.scope):
                     findings.append(
                         _Finding("INTERNAL_DOC", f"SEMANTIC_CORROBORATED:{match.doc_id}"[:128], match.corroboration_score)
                     )
@@ -1366,6 +2033,7 @@ class ContentDLPEngine:
         source_category: str = "generic",
         timings: dict[str, float | int | str] | None = None,
         semantic_snapshot_id: str | None = None,
+        continued_line: bool = False,
     ) -> DLPVerdict:
         began = time.perf_counter()
         deadline = clamp_deadline(deadline)
@@ -1378,9 +2046,19 @@ class ContentDLPEngine:
             if time.monotonic() > active_deadline:
                 raise TimeoutError("inspection deadline")
 
+            # Start while the exact same immutable text passes through the
+            # deterministic detectors. The result is joined before any allow.
+            precheck = None
+            runtime = self.semantic_runtime
+            required = runtime is not None and runtime.mode == "enforce"
+            if required and hasattr(runtime, "start_precheck"):
+                precheck = runtime.start_precheck(
+                    text, snapshot_id=semantic_snapshot_id, deadline=active_deadline,
+                )
             used_window_fast_path = False
             window_hits = 0
             window_misses = 0
+            quote_sources: dict[str, str] = {}
             forms: list[tuple[str, bool]] = []
             findings: list[_Finding] = []
 
@@ -1439,6 +2117,8 @@ class ContentDLPEngine:
                             norm_text = _normalized_form(text)
                             if norm_text is not None:
                                 forms.append((norm_text, False))
+                                if '"' in text or "'" in text:
+                                    quote_sources[norm_text] = text
                         if timings is not None:
                             timings["window_ms"] = round((time.perf_counter() - t_win) * 1000, 3)
                             timings["decode_ms"] = 0.0
@@ -1451,6 +2131,8 @@ class ContentDLPEngine:
                                 active_deadline,
                                 view_hints=cached_hints,
                                 rule_subset=_FULL_TEXT_RULES,
+                                quote_sources=quote_sources,
+                                continued_line=continued_line,
                             )
                         )
                         if timings is not None:
@@ -1470,10 +2152,12 @@ class ContentDLPEngine:
                     active_deadline,
                     self.edm_index.is_registered_value if self.edm_index else None,
                     view_hints=view_hints,
+                    quote_sources=quote_sources,
                     origins=origins,
                 )
                 t1 = time.perf_counter()
-                findings = _rules(forms, active_deadline, view_hints=view_hints)
+                findings = _rules(forms, active_deadline, view_hints=view_hints,
+                                  quote_sources=quote_sources, continued_line=continued_line)
                 t2 = time.perf_counter()
                 findings.extend(_split_credential_layer(forms, active_deadline))
                 t3 = time.perf_counter()
@@ -1529,6 +2213,8 @@ class ContentDLPEngine:
             if time.monotonic() > active_deadline:
                 raise TimeoutError("inspection deadline")
 
+            if required and (self.semantic_runtime is not runtime or runtime.mode != "enforce"):
+                raise RuntimeError("required semantic runtime changed")
             if self.semantic_runtime is not None:
                 if self.semantic_runtime.mode == "observe":
                     # The bounded queue rejects work immediately when full. No
@@ -1563,21 +2249,34 @@ class ContentDLPEngine:
                             active_deadline,
                             semantic_snapshot_id=semantic_snapshot_id,
                             timings=timings,
+                            precheck=precheck,
                         )
                     )
                     if time.monotonic() > active_deadline:
                         raise TimeoutError("inspection deadline")
 
+            verdict = DLPVerdict.from_findings(findings)
             if timings is not None:
+                elapsed_ms = round((time.perf_counter() - began) * 1000, 3)
                 timings["window_cache_hits"] = window_hits
                 timings["window_cache_misses"] = window_misses
                 timings["window_fast_path"] = used_window_fast_path
-                timings["total_ms"] = round((time.perf_counter() - began) * 1000, 3)
+                timings["scan_ms"] = elapsed_ms
+                timings["total_ms"] = elapsed_ms
+                if verdict.decision == "BLOCK":
+                    offsets = sorted({
+                        f.span[0] for f in findings
+                        if f.span is not None and f.rule_id in verdict.rule_ids
+                    })[:32]
+                    if offsets:
+                        timings["_match_offsets"] = offsets
 
-            return DLPVerdict.from_findings(findings)
+            return verdict
         except Exception as error:
             if timings is not None:
-                timings["total_ms"] = round((time.perf_counter() - began) * 1000, 3)
+                elapsed_ms = round((time.perf_counter() - began) * 1000, 3)
+                timings["scan_ms"] = elapsed_ms
+                timings["total_ms"] = elapsed_ms
             return DLPVerdict.failed(timed_out=isinstance(error, TimeoutError))
 
     def inspect_file_bytes(
@@ -1589,26 +2288,95 @@ class ContentDLPEngine:
         source_category: str = "attachment",
         timings: dict[str, float | int | str] | None = None,
         semantic_snapshot_id: str | None = None,
+        password: str | None = None,
+        ocr=None,
+        _inject_delay_ms: float = 0.0,
     ) -> DLPVerdict:
         # Document parsers are imported on demand: a text-only gate must not pay
         # for a PDF/OOXML stack it never calls.
         from .file_extract import MAX_FILE_BYTES, UninspectableFile, extract_text
+        from .file_limits import file_byte_limit, file_inspection_seconds, is_large_text_name
 
+        if self._can_use_isolated_worker(ocr):
+            return self._ensure_file_worker().inspect_file_bytes(
+                name,
+                data,
+                deadline=deadline,
+                source_category=source_category,
+                timings=timings,
+                semantic_snapshot_id=semantic_snapshot_id,
+                password=password,
+                _inject_delay_ms=_inject_delay_ms,
+            )
+
+        effective_ocr = ocr if ocr is not None else self._default_ocr()
         deadline = clamp_deadline(deadline)
-        if not isinstance(data, bytes) or len(data) > MAX_FILE_BYTES:
+        if not isinstance(data, bytes) or not isinstance(name, str) or len(data) > file_byte_limit(name):
+            if timings is not None:
+                timings["file_error"] = ("large text size or type limit" if is_large_text_name(name)
+                                         else "file size or type limit")
+                timings["error_code"] = "FILE_UNINSPECTABLE"
             return DLPVerdict("BLOCK", "FILE_UNINSPECTABLE", ("FILE_UNINSPECTABLE",), ("INSPECTION_ERROR",))
+        large = len(data) > MAX_FILE_BYTES and is_large_text_name(name)
+        if deadline is None:
+            deadline = time.monotonic() + file_inspection_seconds(name, len(data), data=data)
         if deadline is not None and time.monotonic() > deadline:
+            if timings is not None:
+                timings["error_code"] = "DECISION_DEADLINE_EXCEEDED"
             return DLPVerdict.failed(timed_out=True)
+        started = time.perf_counter()
+        spans: list[tuple[int, int, str]] | None = [] if timings is not None else None
         try:
-            text = extract_text(name, data)
-        except UninspectableFile:
+            if large:
+                from .large_file import inspect_large_text
+                return inspect_large_text(self, name, data, deadline=deadline, source_category=source_category,
+                                          timings=timings, semantic_snapshot_id=semantic_snapshot_id)
+            text = extract_text(name, data, deadline=deadline, password=password, ocr=effective_ocr,
+                                timings=timings, spans=spans)
+        except UninspectableFile as error:
+            if timings is not None:
+                timings["file_error"] = str(error)
+                timings["error_code"] = "FILE_UNINSPECTABLE"
+            if deadline is not None and time.monotonic() > deadline:
+                if timings is not None:
+                    timings["error_code"] = "DECISION_DEADLINE_EXCEEDED"
+                return DLPVerdict.failed(timed_out=True)
             return DLPVerdict("BLOCK", "FILE_UNINSPECTABLE", ("FILE_UNINSPECTABLE",), ("INSPECTION_ERROR",))
         except Exception as error:
-            return DLPVerdict.failed(timed_out=isinstance(error, TimeoutError))
-        return self.inspect_text(
+            timed_out = isinstance(error, TimeoutError)
+            if timings is not None:
+                timings["error_code"] = "DECISION_DEADLINE_EXCEEDED" if timed_out else "INSPECTION_FAILED"
+            return DLPVerdict.failed(timed_out=timed_out)
+        finally:
+            if timings is not None and not large:
+                timings["file_extract_ms"] = round((time.perf_counter() - started) * 1000, 3)
+        if timings is not None:
+            timings["extracted_utf8_bytes"] = len(text.encode("utf-8"))
+        if deadline is not None and time.monotonic() > deadline:
+            if timings is not None:
+                timings["error_code"] = "DECISION_DEADLINE_EXCEEDED"
+            return DLPVerdict.failed(timed_out=True)
+        verdict = self.inspect_text(
             text,
             deadline=deadline,
             source_category=source_category,
             timings=timings,
             semantic_snapshot_id=semantic_snapshot_id,
         )
+        if timings is not None:
+            raw_offsets = timings.pop("_match_offsets", None)
+            if verdict.decision == "BLOCK" and not verdict.inspection_failure:
+                offsets: list[int] = []
+                if isinstance(timings.get("match_offset"), int) and timings.get("match_view") in (None, "original", "ocr"):
+                    offsets.append(timings["match_offset"])
+                elif raw_offsets:
+                    offsets.extend(raw_offsets)
+                locations = _resolve_match_locations(
+                    spans or [],
+                    offsets,
+                    text,
+                    fallback_view=str(timings["match_view"]) if timings.get("match_view") else None,
+                )
+                if locations:
+                    timings["match_locations"] = locations
+        return verdict

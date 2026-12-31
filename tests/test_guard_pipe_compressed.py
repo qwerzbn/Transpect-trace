@@ -12,6 +12,7 @@ import transpect_trace.guard.pipe as pipe_module
 from transpect_trace.guard.pipe import _decode_compressed_model_frame
 from transpect_trace.guard.codex_history_wire import pack_history_zstd
 from transpect_trace.guard.policy import GuardDecision
+from transpect_trace.protect.request_budget import DEADLINE, current_budget
 from test_desktop_thread_scope import _request, _serve_frames, _server
 
 HEADER = ('{"schema":"transpect.guard.request/1.0","request_id":"%s",'
@@ -126,8 +127,8 @@ def test_trailing_frame_with_no_output_is_not_part_of_an_accepted_single_frame()
         compressor.compress(BODY) + compressor.compress(b""))) is None
 
 
-@pytest.mark.parametrize("bad_length", [None, "json", "compressed"])
-def test_history_wire_allows_only_with_a_complete_replacement(tmp_path, bad_length):
+@pytest.mark.parametrize("bad_length", [None, "json", "compressed", "timeout"])
+def test_history_wire_allows_only_with_a_complete_replacement(tmp_path, bad_length, monkeypatch):
     server, _ = _server(tmp_path, target=None)
     server.desktop_history_wire = True
     source = '{"input":"old"}'
@@ -135,11 +136,16 @@ def test_history_wire_allows_only_with_a_complete_replacement(tmp_path, bad_leng
     request = _request(source)
     request._compressed_wire_length = (
         1 if bad_length == "compressed" else len(zstandard.ZstdCompressor().compress(source.encode())))
+    if bad_length == "timeout":
+        def overdue(*args):
+            raise TimeoutError
+
+        monkeypatch.setattr("transpect_trace.guard.codex_history_wire.pack_history_zstd", overdue)
 
     def history_decision(request):
         return GuardDecision(request_id=request.request_id, decision="allow", action="none",
                              policy_version="test/1", reason="HISTORICAL_BLOCK_SCRUBBED",
-                             redacted_payload=clean), {"request_id": request.request_id}
+                             redacted_payload=clean), {"request_id": request.request_id, "actual_action": None}
 
     server.engine.evaluate = history_decision
     decision, row = server._evaluate_request(request)
@@ -147,6 +153,8 @@ def test_history_wire_allows_only_with_a_complete_replacement(tmp_path, bad_leng
     end = 4 + struct.unpack_from("<I", frame)[0]
     header = json.loads(frame[4:end])
     assert "redacted_payload" not in header
+    assert "actual_action" not in header
+    assert row["actual_action"] == ("TIMEOUT" if bad_length == "timeout" else "REJECT" if bad_length else None)
     if bad_length:
         assert header["decision"] == row["decision"] == "deny"
         assert header["reason"] == "HISTORY_WIRE_REWRITE_FAILED"
@@ -157,3 +165,25 @@ def test_history_wire_allows_only_with_a_complete_replacement(tmp_path, bad_leng
         body = frame[end + 4:]
         assert len(body) == size == request._compressed_wire_length
         assert zstandard.ZstdDecompressor().decompress(body, allow_extra_data=False) == clean.encode()
+
+
+def test_deadline_during_reply_encoding_corrects_the_committed_audit(tmp_path):
+    server, _ = _server(tmp_path, target=None)
+    encode = server.decision_frame
+
+    def evaluate(request):
+        return GuardDecision(request_id=request.request_id, decision="allow", action="none",
+                             policy_version="test/1", reason="OK"), {
+            "request_id": request.request_id, "actual_action": "ALLOW"}
+
+    def late_reply(decision):
+        current_budget().deadline = 0
+        return encode(decision)
+
+    server.engine.evaluate = evaluate
+    server.decision_frame = late_reply
+    (reply,) = _serve_frames(server, [native_frame(BODY)])
+    assert json.loads(reply[4:])["reason"] == DEADLINE
+    records = [json.loads(line) for line in server.audit.read_text(encoding="utf-8").splitlines()]
+    assert [row["actual_action"] for row in records] == ["ALLOW", "TIMEOUT"]
+    assert records[-1] == server.records[-1] and records[-1]["reason"] == DEADLINE

@@ -211,7 +211,7 @@ def evaluate_fixtures(seed: str) -> dict:
         "latency_ms": {"p50": _percentile(latency, .5), "p95": _percentile(latency, .95),
                        "p99": _percentile(latency, .99)},
         "known_miss": "text_paraphrase",
-        "note": "A future desktop gate must deny REVIEW; this offline evaluation does not verify live enforcement. Unsupported formats are counted separately from detection.",
+        "note": "This offline evaluation does not verify live enforcement. Unsupported formats are counted separately from detection.",
     }
 
 
@@ -386,7 +386,7 @@ def evaluate(paths: dict[str, Path], *, per_dataset: int = 0, seed: str = "2026-
                            "their redacted counterpart is the publisher's own masked_text rather than ours. "
                            "A holdout is still not a blind labelled test set: entity labels are not policy "
                            "actions, and no independent annotator produced expected decisions. "
-                           "A future desktop gate must deny REVIEW; live enforcement is not verified here. "
+                           "Live enforcement is not verified here. "
                            "The confusion matrix below uses separate developer-made synthetic fixtures "
                            "with explicit policy labels."),
         "datasets": {name: {"id": descriptor["id"], "revision": descriptor["revision"],

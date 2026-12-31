@@ -1,0 +1,54 @@
+{
+  "schema": "transpect.desktop-guard.pin/1.0",
+  "codex_desktop_version": "26.1215.5372.0",
+  "package_full_name": "OpenAI.Codex_26.1215.5372.0_x64__2p2nqsd0c76g0",
+  "backend": {
+    "version": "codex-cli 0.179.0-alpha.5.1",
+    "sha256": "eec68e349be489dae916a63c8d63ded1e5ed4467d8938672f48fd8fcd3f47e57",
+    "code_sha256": "59765785e5125daa7f54a1bf476c2e9fd00af1d7ca20f80d7926d12705f39412"
+  },
+  "hooks": {
+    "http": {
+      "rva": "0xb223630",
+      "prefix_hex": "5541574156415541545657534881ec18"
+    },
+    "wss": {
+      "rva": "0x45dd850",
+      "prefix_hex": "555657534883ec58488d6c245048c745"
+    },
+    "drop_headers": {
+      "rva": "0x237e50",
+      "prefix_hex": "555657534883ec58"
+    },
+    "api_error_map": {
+      "rva": "0x46651a0",
+      "prefix_hex": "554157415641554154565753"
+    }
+  },
+  "abi": {
+    "http_denied_tag": 18446744073709551615,
+    "http_body_ptr_offset": 40,
+    "http_body_len_offset": 48,
+    "wss_success_tag": 18446744073709551614,
+    "wss_denied_tag": 29,
+    "api_error_denied_tag": 29,
+    "api_error_build_tag": 9
+  },
+  "adapt": {
+    "drop_headers_signatures": [
+      {
+        "length": 32,
+        "sig_hex": "555657534883ec58488d6c245048c74500feffffff4889cf4883795000741848",
+        "mask_hex": "0000000000000000000000000000000000000000000000000000000000000101"
+      },
+      {
+        "length": 64,
+        "sig_hex": "555657534883ec58488d6c245048c74500feffffff4889cf48837950007418488b7748ff157fa8d7134889c131d24989f0ff1561a9d713488d4718488945d848",
+        "mask_hex": "00000000000000000000000000000000000000000000000000000000000001000000000000010101010000000000000000000001010101000000000000000001"
+      }
+    ]
+  },
+  "validated_by": [
+    "scripts/probe_desktop_guard_production_lab.py (http+wss 7-phase zero-egress self-verify, 2026-12-21)"
+  ]
+}

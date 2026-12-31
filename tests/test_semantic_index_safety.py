@@ -223,6 +223,37 @@ def test_incremental_reuse_requires_exact_model_identity_and_retains_vectors(tmp
     assert store.verify_snapshot().model_version == third.model_version
 
 
+@pytest.mark.parametrize("legacy", [True, False], ids=["legacy", "current"])
+def test_lexical_incremental_build_refreshes_only_stale_features(tmp_path, monkeypatch, legacy):
+    from transpect_trace.protect import semantic_index
+
+    store = SemanticIndexStore(tmp_path)
+    analyzer = semantic_index.LexicalAnalyzer()
+    keep = _doc("alpha", "云杉工坊本月入库三百箱。")
+    first = _build(store, analyzer, [keep, _doc("beta")])
+    if legacy:
+        with sqlite3.connect(store.snapshot_path(first.snapshot_id)) as conn:
+            conn.execute("PRAGMA user_version = 0")
+        _refresh_digest(store, first.snapshot_id)
+
+    # Deletions only copy surviving rows, so they must not mark old features current.
+    reduced = store.remove_documents(["beta"])
+    assert store.verify_snapshot(first.snapshot_id).document_count == 2
+    calls = []
+    extract = semantic_index.extract_lexical_features
+
+    def track(text, *, registered):
+        calls.append(text)
+        return extract(text, registered=registered)
+
+    monkeypatch.setattr(semantic_index, "extract_lexical_features", track)
+    rebuilt = _build(store, analyzer, [keep], reduced.snapshot_id)
+    assert calls == ([keep[1]] if legacy else [])
+    calls.clear()
+    _build(store, analyzer, [keep], rebuilt.snapshot_id)
+    assert not calls
+
+
 def test_incremental_reuse_updates_scope_and_sensitivity(tmp_path):
     store = SemanticIndexStore(tmp_path)
     embedder = _OfflineEmbedder()

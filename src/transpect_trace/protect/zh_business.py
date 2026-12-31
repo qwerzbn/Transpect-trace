@@ -65,14 +65,14 @@ _LEX_END = re.compile(
     r"礼堂|营地|庭院|影院|戏院|大厦|学堂|职校|学校|店铺|车铺|书铺|工场|工区|货场|厂区|冷库|水库|"
     r"养殖场|苗场|茶场|港口|驿站|事务局|事务中心|车行|药局|公寓|写字楼|庄园|"
     r"维修站|配送站|服务处|发电厂|电台|食堂|餐馆|车行|茶楼|剧团|分队|工作站|研究中心|"
-    r"餐饮店|超市|票务处|酒楼|诊所|剧社|报社|协会|(?<!街)坊|铺(?!设|好|路|开|装)|"
+    r"餐饮店|超市|票务处|酒楼|诊所|剧社|报社|协会|(?<!街)坊|铺(?!设|好|路|开|装|了)|"
     r"店(?=的|本|每|上|有|为|是|收|留|共|$)|"
     r"社区(?!卫生|服务)|支队|剧团|俱乐部|中学|农庄|分局|总局|花店|药房|"
     + _ORG_BASE + r"(?:(?!将|给|发给|分给|分配给|向|对|为|的|与|和|及)" + _BRANCH_END + ")?"
 )
 _LEX_START = re.compile(
     r"测得|测出|算出|查明|得出|列明|列有|显示|核定|复核|核实|统计|录入|"
-    r"本届|本轮|本季|本周|上周|本月|上月|今年|去年|暑假|暑期|期间|"
+    r"本届|本轮|本季|本周|上周|本月|上月|[上这下]个月(?!处理|办理|受理|完成)|本次巡展|这场雨[里中]|今年|去年|暑假|暑期|期间|"
     r"退回|退给|返还|收回|分给|发至|分至|来自|送至|送往|交付给|拨给|"
     r"采用|选用|选取|购自|源自|出自|涉及|截至|之后|随后|交由|送达|参考|参照|请|另有|"
     r"还有|分给|分别|前往|归属|收到|交回|计入|还给|核算|测量|走访|调研|核对|核查|领用|"
@@ -88,13 +88,13 @@ _SHORT_ORG = re.compile(
     r"云盘|云端|鲜配|电台|出版|听书|影像|广告|影业|保洁|包装|机电|数智|门店)"
     r"(?=分别|本[年月周季]|上[年月周季]|每[年月周日天]|实际|平均|预计|确认|含税|实收|"
     r"可用|晚了|逾期|应收|应付|成交|入库|出库|发货|预算|营收|收入|利润|成本|库存|采购|第一|首次|送来|要|"
-    r"上个|下个|这[次批回家]|那[批份边家]|代[工管]|垫付|缴纳|委托|签约|宣布|支付|"
-    r"已|还|向|从|给|把|由|将|预留|认领|今天|昨日|昨天|当日|渠道|进来|送到|下单|交了|申请|"
+    r"上个|下个|这[次批回家]|那[批份边家]|代[工管]|垫付|缴纳|委托|签约|宣布|支付|一次解决率|超过合同期限|"
+    r"已|还|向|从|给|把|由|将|预留|认领|今天|昨日|昨天|昨晚|昨夜|当日|渠道|进来|送到|下单|交了|申请|"
     r"[一二三四五六七八九十]{1,3}月|的|为|是|有|共|$)"
 )
 _NON_PARTY = re.compile(
     r"^(?:本地|某家|当月|上月|每家|此次|本批|目前|现场|各场|通过|部门|他人|全体|下次|上次|"
-    r"车间|开会|附近|该批|已经|内部|大家|这些|长期|生产|其他|沿街)|(?:进|入|出|返|回|全|闭|到|离|总|各)$")
+    r"车间|开会|附近|该批|已经|内部|大家|这些|长期|生产|其他|沿街|没算|未计入|不含)|(?:进|入|出|返|回|全|闭|到|离|总|各)$")
 
 
 def _organizations(span: str, *, lexical: bool = False) -> list[str]:
@@ -115,6 +115,8 @@ def _organizations(span: str, *, lexical: bool = False) -> list[str]:
             start = suffix.end()
         if lexical and not start and (short := _SHORT_ORG.match(word)):
             stem = _LEX_START.split(short[1])[-1]
+            if short[2] == "咨询" and stem in {"登录", "续费", "售后", "退款"}:
+                continue
             if len(stem) >= 2 and not (_GENERIC.match(stem) or _NON_PARTY.search(stem)):
                 names.append(stem + short[2])
     return names
@@ -253,11 +255,11 @@ def _paired_clause(clause: str, values: list[Quantity]):
 _RECIPIENT = re.compile(r"^[\u3400-\u9fff]{0,8}?"
                         r"(?:退回|退给|交给|拨给|送往|送至|分给|分配给|来自|源自|出自|归|给|由|是)")
 _ROLE_BREAK = re.compile(
-    r"春季|夏季|秋季|冬季|本轮|暑期|暑假|本次|本期|本批|本月|本周|本季|本年|首批|当日|"
+    r"春季|夏季|秋季|冬季|本轮|暑期|暑假|本次|本期|这期|本批|本月|本周|本季|本年|首批|当日|"
     r"试产|试运行|新品|核定|实际|累计|合计|实到|到场|共计|验收|复测|确认|平均|"
     r"净重|浓度|数量|含量|时长|成片|可租|租用|出租|可供|提供|采用|选用|安排|订了|"
     r"备货|供应|采购|消耗|耗用|用去|用了|耗时|使用|容量|分配|申领|申报|领用|"
-    r"增加|新增|补织|补做|列明|排产|发放|允许|实收|领取|拨付|"
+    r"增加|新增|补织|补做|列明|排产|发放|允许|实收|领取|拨付|拿到|里放|"
     r"部分|获批|修复|只能|只领|拟放映|放映|天然气|耗气|可用|检查|接待|检修|补书|补上|"
     r"合格|达标|做成|控制|定在|定为|调为|设为|约定|执行|静置|适应|放置|需要|准备|接着|"
     r"提前|锁定|留给|剩余|剩下|保留|仅有|用了|只有|锁了|暂留|上月|上周|"
@@ -268,14 +270,14 @@ _ROLE_EXCLUDE = _NOISE | {"到场", "投入", "进场", "人数", "接受", "首
                            "中位数", "平均数", "平均值", "均值", "最大值", "最小值", "比例", "总量",
                            "其中", "共计", "发出", "完成", "第一", "第二", "核算", "以后"}
 _LOCAL_END = re.compile(r"[一二三四五六七八九十东西南北日夜早晚甲乙丙丁][院区仓站班组线队店馆厂场园款]|[上下]游")
-_PER_UNIT = re.compile(r"每(?:一|个)?(位学员|人|户|台|份|件|张|箱|瓶|袋|包|盒|套|间|晚|班|批|公斤|千克|吨|升|立方米)")
+_PER_UNIT = re.compile(r"每(?:一|个)?(位学员|人|桌|户|台|份|件|张|箱|瓶|袋|包|盒|套|间|晚|班|批|公斤|千克|吨|升|立方米)")
 _VENUE = ("礼堂", "剧场", "音乐厅", "剧院", "场馆", "门店", "分店", "分站", "分厂", "车间")
 _PRODUCT = re.compile(r"(?:采购|订购|购入|订了|申领|发货|发出|分装|订货|调拨)(?:了)?([\u3400-\u9fff]{2,8})$")
 # Unlisted brands can occupy the same grammatical slot on parallel lines.
 # Keep the full noun. A shared suffix, topic or institution type is too weak.
 _PREDICATE = re.compile(
     r"的|为|是|有|已|将|向|把|于|以|共|在|按|每|各|要|需|可|应|拟|"
-    r"本[轮期次月年周季批]|[上下][周月季]|这[次轮期批]|今年|去年|明年|"
+    r"本[轮期次月年周季批]|[上下][周月季]|这个[月周]|这[次轮期批]|今年|去年|明年|"
     r"完成|通过|核定|收到|领取|承诺|答应|达到|提供|实收|实付|申领|记为|记作|记录|"
     r"送[来交出达]|交[来付货]|交了|提交|退[回还]|接收|调[入出]|"
     r"实际|平均|累计|合计|预[计算留定]|计划|确认|目前|总计|留[出存]|"
@@ -283,7 +285,8 @@ _PREDICATE = re.compile(
     r"营业|投入|销售|购[入买]|发[货放]|出库|入库|收入|营收|利润|"
     r"年[产度]|供应|同比|单价|报价|合同|月均|日均|分成|报[送价]|使用|"
     r"获[准批得]|获利|增长|减少|需要|新增|要求|位于|截至|决定|承担|"
-    r"工作日|周末|首批|启用|公布|设定|测得|试[产做点用]|控制|离线|在线|冬季|春季|夏季|秋季")
+    r"工作日|周末|首批|启用|公布|设定|测得|试[产做点用订]|控制|离线|在线|冬季|春季|夏季|秋季|"
+    r"铺了|退了|收了")
 _NOUN_PREFIX = re.compile(
     r"^(?:其中|截至|来自|按照|确认|另外|根据|此次|交给|分别|还有|本期|本次|本月|"
     r"上月|本周|上周|通过|按|在|为|给|由|将|和|与|向|从|是|及|请|到|对|据)+")
@@ -293,6 +296,9 @@ _GENERIC_ROLE = re.compile(
     r"采购|运营|数量|记录|同类|须|预计|目标|验收|当前|实际)|"
     r"(?:数量|时间|总量|平均|累计|工作|额度|合计|最高|最低|单价|总价|日期|比例|金额|"
     r"面积|价格|库存|验收|销售|产量|收入|费用|合同|成本|报告|需要|人员|员工|数据|统计)$")
+_FEE_LABELS = ("租金", "押金")
+_EVENT_NAME = re.compile(r"[\u3400-\u9fff]{2,6}?(?:市集|集市|展会|博览会|交易会|展销会|手作节|音乐节|美食节)")
+_EVENT_TIMES = ("开市前", "开市后", "闭市前", "闭市后", "开业前", "开业后", "停业前", "停业后")
 
 
 def _unlisted_name(label: str) -> str:
@@ -318,7 +324,8 @@ _EXACT_METRIC = {
     "total": "总价|总金额|合计金额",
     "duration": "用时|时长|耗时", "thickness": "厚度", "concentration": "浓度",
     "savings": "节省|节约|节能量|少用|减少了", "length": "长度|全长|壳长|体长",
-    "height": "壳高|高度|身高", "expiry": "逾期|晚了|超期|延误",
+    "height": "壳高|高度|身高", "expiry": "逾期|晚了|超期|延误|超过合同期限",
+    "resolution": "一次解决率", "pending": "待验收|尚未验收", "rejected": "未通过验收",
     "refund": "退款|退费|退还|返款", "paid": "付费(?!票)|花钱购买|付钱|付款购买",
     "total_time": "全程时间|总时长", "redeem": "兑换|用券|核销",
     "share": "分成|提成|分红", "rewind": "回放|回退|倒回", "advance_time": "快进|跳过|略过",
@@ -326,13 +333,18 @@ _EXACT_METRIC = {
 _SPECIFIC = re.compile("|".join(f"(?P<{k}>{pattern})" for k, pattern in _EXACT_METRIC.items()))
 _NO_IMPLICIT_METRIC = frozenset(("budget", "revenue", "cost", "profit", "loss", "growth", "decrease",
                                 "savings", "paid", "redeem", "length", "height", "returns", "waiting",
-                                "contract", "valuation", "availability", "latency", "defect"))
+                                "contract", "valuation", "availability", "latency", "defect", "resolution",
+                                "pending", "rejected", "consumption", "total"))
 _STANDALONE = frozenset(("budget", "revenue", "cost", "valuation", "contract", "profit", "savings",
                          "length", "thickness", "height", "concentration", "growth", "paid", "redeem",
                          "waiting", "rewind", "advance_time"))
 
 
 def ambiguous_claim(clause: str) -> bool:
+    # A measured delay relative to a deadline is distinct from a lower
+    # bound on the quantity. Retain negation and all other range markers.
+    if "超过合同期限" in clause and not re.search(r"[未没不]|没有", clause):
+        clause = clause.replace("超过合同期限", "逾期")
     return bool(_AMBIGUOUS.search(clause) or _CONTRARY.search(clause))
 
 
@@ -366,6 +378,13 @@ def _lexical_measure(q: Quantity, context: str, right: str, attribute: str, cade
             attribute = after_metric.lastgroup
     if q.unit == "ms" and re.search(r"等候|等待|候车|排队", context):
         attribute = "waiting"
+    if (q.unit == "ms" and attribute == "unit" and context.endswith(("平均用", "平均需"))
+            and right.startswith(("显示首", "返回首", "出现首"))):
+        attribute = "waiting"
+    if attribute == "returns" and "回收活动" in context and "收到" in context:
+        attribute = "unit"
+    if q.unit == "L" and attribute == "unit" and "消耗" in context and "水" in context + right:
+        attribute = "consumption"
     if currency:
         basis = basis or basis_prefix
         if attribute == "returns":
@@ -382,7 +401,9 @@ def _lexical_measure(q: Quantity, context: str, right: str, attribute: str, cade
 
 
 def _lexical_names(label: str, right: str, *, actors: list[str], heading: str,
-                   inherited: str | None, metric_pattern: re.Pattern, attribute: str) -> dict[str, str]:
+                   inherited: str | None, metric_pattern: re.Pattern, attribute: str,
+                   fee_owner: str) -> dict[str, str]:
+    heading = fee_owner or heading
     titles = _TITLE.findall(label)
     if len(titles) > 1:
         return {}
@@ -445,15 +466,28 @@ def _lexical_names(label: str, right: str, *, actors: list[str], heading: str,
         for term in labels:
             # A department or product shared by two issuers is not a match.
             out[owner + "\0" + term] = "s"
+            if re.fullmatch(r"[\u3400-\u9fff]{1,3}[红黄蓝绿白黑紫灰橙粉青]色", term):
+                out[owner + "\0" + term[:-1] + "款"] = "s"
+            if owner == fee_owner and not explicit and term.endswith(_FEE_LABELS):
+                # Older indexes can include the opening/closing time in the
+                # heading. A shortened query still needs both owner and fee.
+                if owner.endswith(_EVENT_TIMES):
+                    out[owner[:-3] + "\0" + term] = "s"
+                else:
+                    for suffix in _EVENT_TIMES:
+                        out[owner + suffix + "\0" + term] = "s"
     return out
 
 
-def _unique_subjects(tokens: set[str], *, registered: bool, heading: str) -> frozenset[str]:
+def _unique_subjects(tokens: set[str], *, registered: bool, heading: str,
+                     local_metrics: set[tuple[str, str]] | None = None) -> frozenset[str]:
     """Discard ambiguous assignments to one subject, never zip competing values."""
     values = defaultdict(set)
     parallel = defaultdict(set)
     unit_values = defaultdict(set)
     owner = digest(heading) if heading else None
+    for unit, value in local_metrics or ():
+        unit_values[digest(unit)].add(digest(value))
     for token in tokens:
         _, name, unit, attr, cadence, value, detail = token.split(":")
         values[name, unit, attr, cadence].add(value)
@@ -491,6 +525,17 @@ def _lexical_heading(text: str) -> tuple[str, bool]:
     return "", False
 
 
+def _fee_owner(clause: str) -> str:
+    """Recognize an event heading, including one directly before a fee."""
+    noun = _unlisted_name(clause[:32])
+    if noun.endswith(_FEE_LABELS):
+        event = _EVENT_NAME.match(noun)
+        return event[0] if event else ""
+    if _EVENT_NAME.fullmatch(noun) or noun.endswith(_EVENT_TIMES) or any(fee in clause for fee in _FEE_LABELS):
+        return noun
+    return ""
+
+
 def _project_scope(text: str) -> str:
     """An allocation under one explicitly named project cannot prove another."""
     roots = set()
@@ -499,6 +544,132 @@ def _project_scope(text: str) -> str:
         if len(stem) >= 2 and not _GENERIC.match(stem):
             roots.add(stem)
     return next(iter(roots)) if len(roots) == 1 else ""
+
+
+_REPORT_PERIOD = re.compile(_CALENDAR.pattern + r"|[春夏秋冬]季|暑假|暑期|寒假|寒期|昨晚|昨夜|今晚|"
+                           r"[上下]期|[0-9零一二三四五六七八九十]{1,3}月份?(?:[0-9一二三四五六七八九十]{1,3}日)?")
+_SITE = re.compile(r"^(?:昨晚|昨夜|上周|本周|这个长假|本次长假)?"
+                   r"([\u3400-\u9fff]{2,8}?(?:中转仓|阅览室|生产线|渡线|风场|店))"
+                   r"(?=本期|本次|[上下本这](?:个)?[月周季]|\d{4}年|[春夏秋冬]季|暑期|暑假|寒假|寒期|昨晚|昨夜|"
+                   r"发出|发运|运出|留存|用电|消耗|生产用电|就用|用了|记|结算|假期|累计|一共|运送|运载|送了|"
+                   r"额外开放|整个暑假|延长开放|多开)")
+_PAID_RATE = re.compile(r"付费(?:买课|购买|比例)|(?:买课|购买|付费)的?转化率")
+_REPORT_EXCLUDE = re.compile(
+    r"合计|总计|分别|[和与及、]|未通过|待验收|计划|目标|预测|预计|差额|同比|环比|"
+    r"增[加长]|提高|提升|下降|减少|降低|节省|节约|缩短|超出|多出|低于|高于")
+_TEST_SUBJECT = re.compile(r"^([\u3400-\u9fff]{3,10}?)(?:的|本次|这次)?([低高常]温)(?:复测|测试)")
+
+
+def _report_period(sentence: str, previous: str) -> str | None:
+    """Do not merge figures from different reporting periods."""
+    raw = _REPORT_PERIOD.findall(sentence) or _REPORT_PERIOD.findall(previous)
+    periods = {p.replace("个", "").replace("这", "本").replace("暑假", "暑期")
+               .replace("寒假", "寒期").replace("昨夜", "昨晚") for p in raw}
+    return next(iter(periods), "") if len(periods) <= 1 else None
+
+
+_BUILD_COST = re.compile(r"(?:搭建([\u3400-\u9fff]{2,5})|([\u3400-\u9fff]{2,5})搭建)(?:获批|另批了?|预算为?)$")
+
+
+def _item_measure(q: Quantity, owner: str, left: str, right: str) -> str:
+    """Retain the object of the action across verb-first and noun-first forms."""
+    description = left.removeprefix(owner)
+    if q.unit == "cny":
+        description = re.sub(r"^(?:本轮|本次|这次|巡展|的)+", "", description)
+        cost = _BUILD_COST.fullmatch(description)
+        if cost:
+            return "build_budget\0" + (cost[1] or cost[2])
+    if q.unit == "kg" and re.search("换箱|更换外箱|重新装箱", right):
+        product = re.fullmatch(r"(?:本批|这批)([\u3400-\u9fff]{2,6})中有", description)
+        if not product:
+            product = re.match(r"([\u3400-\u9fff]{2,6}?)(?:待|需|需要|要)(?:换箱|更换外箱|重新装箱)", right)
+        if product:
+            return "repack\0" + product[1]
+    return ""
+
+
+def _reported_measure(q: Quantity, clause: str, sentence: str, previous: str,
+                      actor: str | None, heading: str) -> str:
+    """Bind a shared report heading to a named row, without loosening unit matches."""
+    left = clause[:q.start].strip()
+    if not left or _REPORT_EXCLUDE.search(clause):
+        return ""
+    site = _SITE.match(left)
+    if site and _BRANCH.search(left[site.end():].replace("退款", "")):
+        return ""
+    subject = site[1] if site else actor
+    metric = ""
+    if q.unit == "ms" and "冷启动" in left and "平均" in clause and re.search(r"屏幕亮起|亮屏", clause):
+        device = _TEST_SUBJECT.match(sentence)
+        if not device and left.startswith("冷启动"):
+            device = _TEST_SUBJECT.match(previous)
+        if device:
+            subject = device[1]
+            metric = "cold_start_display\0" + device[2]
+    elif q.unit == "%":
+        # An introductory rate can govern simple rows ("甲渠道是…")
+        # but cannot override a second, explicitly named measure.
+        title = sentence.partition(",")[0]
+        if (_PAID_RATE.search(clause) or (subject and left.startswith(subject)
+                and title.endswith("转化率") and _PAID_RATE.search(title) and not ambiguous_claim(title)
+                and left[len(subject):] in {"", "渠道", "渠道是", "渠道为", "渠道达到", "渠道录得"})):
+            metric = "paid_rate"
+    elif q.unit == "ms" and "中位" in sentence and "平均" not in clause and re.search(r"首[个条次]结果", sentence):
+        metric = "median_first_result"
+    elif not site:
+        if not heading or (actor and actor != heading):
+            return ""
+        subject = heading
+        metric = _item_measure(q, heading, left, clause[q.end:])
+    elif q.unit == "kWh" and subject.endswith("生产线") and re.search(r"用电|消耗|用了|记了", left):
+        if not re.search(r"节省|节约|节能|少用|减少|下降|发电|照明", sentence):
+            metric = "power_usage"
+    elif q.unit == "kWh" and subject.endswith("风场"):
+        if "结算" in sentence or re.fullmatch(r"[^,]+风场记[^,]+(?:,[^,]+风场记[^,]+)+", sentence):
+            metric = "settled_energy"
+    elif q.unit == "ms" and subject.endswith("阅览室") and re.search(r"额外开放|延长开放|多开了", left):
+        metric = "extra_opening"
+    elif q.unit == "人次" and subject.endswith("渡线") and re.search(r"运送|送了|运载", left):
+        metric = "passengers"
+    elif q.unit == "cny" and subject.endswith("店") and (
+            "退款准备金" in left or ("留存" in left and "退款准备金" in previous)):
+        metric = "refund_reserve"
+    elif q.unit == "kg" and subject.endswith("中转仓"):
+        item = re.search(r"(?:发出|运出|发运)的?([\u3400-\u9fff]{2,8})净重(?:为|是)?$", left)
+        if not item and re.search(r"(?:筐|箱|包装)的重量扣了|扣除(?:筐|箱|包装)重", sentence):
+            item = re.search(r"(?:发出|运出去|发运)的([\u3400-\u9fff]{2,8})有$", left)
+        if item:
+            metric = "outbound_net\0" + item[1]
+    if not metric or not subject or _GENERIC.match(subject):
+        return ""
+    period = _report_period(sentence, previous)
+    if period is None:
+        return ""
+    # Keep the period in the subject hash: a missing or incompatible time
+    # must never satisfy this extra route through the generic 'any' cadence.
+    return digest("\0".join(("report", subject, metric, period)))
+
+
+def _resolve_pair(clauses: list[str]) -> None:
+    """Resolve adjacent 'former/latter' rows only for an explicit pair."""
+    for i in range(2, len(clauses)):
+        first, last = clauses[i - 1:i + 1]
+        if not first.startswith(("前一家", "前者")) or not last.startswith(("后一家", "后者")):
+            continue
+        lead = clauses[i - 2]
+        parties = _organizations(lead, lexical=True)
+        if (len(parties) != 2 or parties[0] == parties[1]
+                or len(re.findall("[和与及]", lead)) != 1
+                or not any(parties[0] + sep + parties[1] in lead for sep in "和与及")
+                or any(ambiguous_claim(c) for c in (lead, first, last))
+                or _organizations(first + "," + last, lexical=True)):
+            continue
+        first = re.sub("^前(?:一家|者)", "", first)
+        last = re.sub("^后(?:一家|者)", "", last)
+        a, b = (list(iter_quantities(c, lexical=True)) for c in (first, last))
+        if len(a) == len(b) == 1 and a[0].unit == b[0].unit:
+            clauses[i - 1] = parties[0] + first
+            clauses[i] = parties[1] + last
 
 
 def business_tokens(text: str, metric_pattern: re.Pattern, *, registered: bool,
@@ -512,9 +683,20 @@ def business_tokens(text: str, metric_pattern: re.Pattern, *, registered: bool,
     tokens = set()
     if heading and not lexical:
         tokens.add("h:" + digest(heading))
+    check_fees = lexical and not registered and any(fee in text for fee in _FEE_LABELS)
+    previous_owner = ""
+    last_sentence = ""
     for sentence in re.split(r"[。；;！？!?\n]", text):
+        if not sentence.strip():
+            continue
+        fee_owner, previous_owner = previous_owner, ""
+        previous, last_sentence = last_sentence, sentence
+        sentence_tokens = set()
+        local_metrics = set()
         ordered = "分别" in sentence and (not lexical or bool(re.search(r"[、和与及][^,]{1,24}分别", sentence)))
         clauses = [sentence] if ordered else _BREAK.split(sentence)
+        if lexical and ("后一家" in sentence or "后者" in sentence):
+            _resolve_pair(clauses)
         basis_prefix = ""
         if lexical and len(clauses) > 1 and "每" in clauses[0] and not _organizations(clauses[0], lexical=True):
             basis_prefix = _price_basis(clauses[0])
@@ -528,7 +710,13 @@ def business_tokens(text: str, metric_pattern: re.Pattern, *, registered: bool,
                 previous_clause = ""
                 previous_title = ""
                 continue
+            if check_fees and (issuer := _fee_owner(clause)):
+                # The heading can introduce a list of receipts in the next
+                # sentence. A nearer issuer supersedes it immediately.
+                fee_owner = previous_owner = issuer
             values = list(iter_quantities(clause, lexical=lexical))
+            if lexical and "一次解决率" in clause:
+                values = [q for q in values if not clause.startswith("一次解决率", q.start)]
             # Keep a unit price attached to a preceding quantity, but never
             # assign an unknown peer's amount to the previous recipient.
             prior, previous_clause = previous_clause, clause
@@ -594,18 +782,51 @@ def business_tokens(text: str, metric_pattern: re.Pattern, *, registered: bool,
                 if lexical:
                     attribute, cadence, unit = _lexical_measure(
                         q, context, right, attribute, cadence, basis_prefix)
+                    if len(values) == 1 and len(actors) <= 1 and not paired:
+                        actor = actors[0] if actors else inherited
+                        if not actor and q.unit == "ms":
+                            actor = _unlisted_name(label)
+                        subject = _reported_measure(q, clause, sentence, previous, actor, heading)
+                        if subject:
+                            sentence_tokens.add(f"f:{subject}:{digest(unit)}:report:any:{digest(q.value)}:s")
+                    if unit == "ms" and ("发车间隔" in sentence or "一班" in sentence):
+                        peak = re.search(r"(工作日|周末)(早高峰|晚高峰)", sentence)
+                        if peak:
+                            cadence = "t" + digest(peak[0] + ":" + cadence)
+                    # A short label can still rule out a competing generic
+                    # total even when it cannot provide evidence on its own.
+                    if not registered and not actors and attribute != "unit":
+                        local_metrics.add((unit, q.value))
+                    is_fee = check_fees and any(fee in label for fee in _FEE_LABELS)
+                    if is_fee and label.endswith("收了"):
+                        label = label[:-2] + "实收"
+                    if not registered and "去掉" in label:
+                        label = label.replace("去掉", "消除")
                     names = _lexical_names(
                         "" if after_conjunction and not paired else label,
                         "" if paired else right, actors=actors, heading=heading,
                         inherited=inherited if not (index or paired) else None,
-                        metric_pattern=metric_pattern, attribute=attribute)
+                        metric_pattern=metric_pattern, attribute=attribute,
+                        fee_owner=fee_owner if is_fee else "")
+                    # A period can disambiguate a company's suffix in a
+                    # summary. Older lists store the same name as a peer.
+                    if not registered and not is_fee and attribute == "unit" and len(actors) == 1:
+                        actor = actors[0]
+                        if names.get(actor) == "o" and not _BRANCH.search(actor) and _unlisted_name(actor) == actor:
+                            names["peer\0" + actor] = "l"
                     # A local descriptor must stay with its explicit parent.
                     # Unknown peer labels additionally require parallel
                     # assignments in the enrolled document (see below).
                     if not scoped and not actors and not _TITLE.search(label) and not after_conjunction:
                         noun = _unlisted_name(label)
+                        # Keep bare excerpts searchable. With an issuer, a
+                        # fee label alone must never override that binding.
+                        if is_fee and (fee_owner or noun != heading):
+                            noun = ""
                         if noun and (not _BRANCH.search(noun) or noun.endswith(("店", "线", "站"))):
                             names["peer\0" + noun] = "l"
+                            if not registered and "消耗" in label and not noun.endswith("用了"):
+                                names["peer\0" + noun + "用了"] = "l"
                 else:
                     unit = q.unit
                     names = _local_names(label, heading, metric_pattern)
@@ -629,8 +850,16 @@ def business_tokens(text: str, metric_pattern: re.Pattern, *, registered: bool,
                         if not _BRANCH.search(rest) and not _BRANCH.search(right[:8]):
                             names[actor] = "o"
                 for name, detail in names.items():
-                    tokens.add(":".join(("f", digest(name), digest(unit), attribute, cadence,
-                                         digest(q.value), detail)))
+                    sentence_tokens.add(":".join(("f", digest(name), digest(unit), attribute, cadence,
+                                                  digest(q.value), detail)))
+        # Another paragraph can make the chunk heading ambiguous. Apply the
+        # same single-owner check locally before merging independent sentences.
+        if local_metrics and sentence_tokens:
+            owner, named = (heading, scoped) if scoped else _lexical_heading(sentence)
+            if named:
+                sentence_tokens = _unique_subjects(sentence_tokens, registered=False, heading=owner,
+                                                   local_metrics=local_metrics)
+        tokens.update(sentence_tokens)
     if lexical:
         result = _unique_subjects(tokens, registered=registered, heading=heading or "")
         if project and result:

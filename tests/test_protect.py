@@ -43,9 +43,15 @@ def test_tool_schema_declaration_does_not_become_actual_tool_call_or_secret():
     assert ProtectionEngine().evaluate(request).decision=='ALLOW'
     assert not any(f.kind=='tool_call' for f in normalize(request).fields)
 
-def test_review_and_unknown_fail_closed():
-    result=ProtectionEngine(ProtectionPolicy(review_rules=['EMAIL_SHAPE'])).evaluate(event({'model':'x','input':'fixture@example.test'}))
-    assert result.decision=='REVIEW' and result.requested_action=='block_request'
+@pytest.mark.parametrize('action',['block_request','block_session','terminate_process'])
+def test_legacy_rule_match_blocks_only_this_request(action):
+    engine=ProtectionEngine(ProtectionPolicy(review_rules=['EMAIL_SHAPE'],deny_action=action))
+    result=engine.evaluate(event({'model':'x','input':'fixture@example.test'}))
+    assert result.decision=='BLOCK' and result.requested_action=='block_request'
+    assert 'REVIEW' not in result.model_dump_json()
+    assert engine.evaluate(event()).decision=='ALLOW'
+
+def test_unknown_fails_closed():
     request=event();request.completeness='partial'
     assert ProtectionEngine().evaluate(request).decision=='UNKNOWN'
     request=event();request.body=b'corrupted'

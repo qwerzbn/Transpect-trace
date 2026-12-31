@@ -13,8 +13,37 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import package_desktop_vm_source
 from audit_release import MAX_FILE_SIZE, audit
 from check_repository import check_wheel
+
+
+def test_distribution_and_launchers_use_local_hooks_only():
+    """Check the shipped sources and both startup routes, without launching a client."""
+    manifest = json.loads((ROOT / "release-files.json").read_text(encoding="utf-8"))
+    files = set(manifest["files"])
+    required = {
+        "scripts/claude_guard.py", "scripts/desktop_guard.py",
+        "scripts/evaluate_gateway_hook.py", "src/transpect_trace/protect/native_collection.py",
+        "src/transpect_trace/protect/tool_exec.py", "src/transpect_trace/protect/desktop_bridge.py",
+    }
+    assert required <= files
+    assert "scripts/install_codex_managed_gate.ps1" not in files
+    assert ".codex/hooks.json" not in files
+    for path in ("scripts/guard-service.bat", "scripts/start.sh", "scripts/guard_hub.py",
+                 "scripts/desktop_guard.py", "scripts/install_guard_hub.ps1"):
+        source = (ROOT / path).read_text(encoding="utf-8").casefold()
+        assert all(item not in source for item in (
+            "install_codex_hook_gate", "install_codex_managed_gate", "userpromptsubmit",
+            "codex_gate_service", "hooks.json",
+        )), path
+    assert not [p for p in files if "proxy" in Path(p).stem.lower()]
+    launcher = (ROOT / "scripts" / "start.sh").read_text(encoding="utf-8")
+    assert "launcher=scripts/claude_guard.py" in launcher
+    assert "launcher=scripts/desktop_guard.py" in launcher
+    for name in ("pyproject.toml", "uv.lock", "scripts/start.sh", ".github/workflows/python-checks.yml"):
+        source = (ROOT / name).read_text(encoding="utf-8").lower()
+        assert all(token not in source for token in ("mitmproxy", "mitmdump", "claude-proxy")), name
 
 
 def test_staged_and_working_tree_release_checks(tmp_path):
@@ -72,6 +101,36 @@ def source_tree(tmp_path):
     return write_manifest
 
 
+def test_project_hook_configuration_cannot_ship(tmp_path, source_tree):
+    path = tmp_path / ".codex" / "hooks.json"
+    path.parent.mkdir()
+    path.write_text("{}", encoding="utf-8")
+    source_tree(".codex/hooks.json")
+    assert audit(tmp_path, working_tree=True)["issues"] == [
+        {"path": ".codex/hooks.json", "reason": "private_or_generated_asset"}
+    ]
+
+
+def test_working_tree_removal_requires_deleting_both_file_and_manifest_entry(tmp_path, source_tree):
+    note = tmp_path / "obsolete.md"
+    note.write_text("ghp_" + "a" * 36, encoding="utf-8")
+    source_tree(note.name)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "--", "."], check=True)
+
+    source_tree()
+    assert audit(tmp_path, working_tree=True)["issues"] == [
+        {"path": note.name, "reason": "not_in_release_allowlist"}
+    ]
+    note.unlink()
+    assert audit(tmp_path, working_tree=True)["passed"]
+    assert audit(tmp_path)["issues"] == [{"path": note.name, "reason": "github_token"}]
+
+    source_tree(note.name)
+    assert audit(tmp_path, working_tree=True)["issues"] == [
+        {"path": note.name, "reason": "missing_release_file"}
+    ]
+
+
 def test_pending_code_cannot_hide_behind_an_old_allowlist(tmp_path, source_tree):
     for name in ("src/transpect_trace/protect/window_cache.py", "tests/test_new.py",
                  "native/guard/example.c", "scripts/new_check.py", "tests/fixtures/new_set.json"):
@@ -84,6 +143,29 @@ def test_pending_code_cannot_hide_behind_an_old_allowlist(tmp_path, source_tree)
         "native/guard/example.c", "scripts/new_check.py", "tests/fixtures/new_set.json",
     }
     assert all(issue["reason"] == "not_in_release_allowlist" for issue in issues)
+
+
+def test_monitor_sources_and_runtime_assets_require_release_entries(tmp_path, source_tree, monkeypatch):
+    files = ("web/package-lock.json", "web/build.mjs", "web/src/app.tsx", "web/static/app.js")
+    dependency = "web/node_modules/react/index.js"
+    (tmp_path / ".gitignore").write_text("/web/node_modules/\n", encoding="utf-8")
+    for name in (*files, dependency):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("", encoding="utf-8")
+
+    assert audit(tmp_path, working_tree=True)["issues"] == [
+        {"path": name, "reason": "not_in_release_allowlist"} for name in sorted(files)
+    ]
+    source_tree(*files)
+    assert audit(tmp_path, working_tree=True)["passed"]
+    source_tree(*files, dependency)
+    assert audit(tmp_path, working_tree=True)["issues"] == [
+        {"path": dependency, "reason": "private_or_generated_asset"}
+    ]
+
+    monkeypatch.setattr(package_desktop_vm_source, "ROOT", tmp_path)
+    assert package_desktop_vm_source.sources() == [tmp_path / "web/static/app.js"]
 
 
 def test_required_imports_are_checked_without_loading_local_modules(tmp_path, source_tree):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,3 +55,25 @@ def test_long_throughput_fixture_is_sized_but_not_part_of_accuracy_corpus():
         assert kib * 1024 - 3 < len(text.encode("utf-8")) <= kib * 1024
         assert "离线合成段落 00000" in text
         assert all(text != row["text"] for row in cases)
+
+
+def test_incremental_benchmark_starts_each_trial_with_a_fresh_index(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import bench_semantic_incremental
+    from transpect_trace.protect import content_dlp
+
+    indexes = []
+    engine = content_dlp.ContentDLPEngine
+
+    def capture_engine(**kwargs):
+        indexes.append(kwargs["content_index"])
+        return engine(**kwargs)
+
+    monkeypatch.setattr(content_dlp, "ContentDLPEngine", capture_engine)
+    args = SimpleNamespace(src=ROOT / "src", model_dir=None, kib=[1], repeat=2,
+                           seconds=10, precheck=False)
+    report = bench_semantic_incremental.measure(args, tmp_path)
+    assert report["complete"] == 12
+    first, second = indexes
+    assert first.cache_identity == second.cache_identity
+    assert first is not second

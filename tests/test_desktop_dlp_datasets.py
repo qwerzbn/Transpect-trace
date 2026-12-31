@@ -21,6 +21,7 @@ def test_gretel_annotation_formats_and_rejection():
 
 def test_synthetic_fixture_matrix_and_no_raw_content_in_report():
     report = evaluation.evaluate_fixtures("2026-11-04")
+    assert "REVIEW" not in report["note"]
     assert report["matrix"]["ALLOW"] == {"ALLOW": 9}
     assert report["matrix"]["BLOCK"] == {"BLOCK": 12, "ALLOW": 1}
     rows = {row["case"]: row for row in report["rows"]}
@@ -98,6 +99,7 @@ def test_default_evaluation_is_full_and_marks_policy_truth_unavailable(monkeypat
             ("gretel_en", "two", "Public note two", set(), "Public note two")]
     monkeypatch.setattr(evaluation, "_rows", lambda _paths: rows)
     report = evaluation.evaluate({})
+    assert "REVIEW" not in report["interpretation"]
     assert report["schema"] == "transpect.desktop-dlp.dataset-evaluation/1.2"
     assert report["selection_mode"] == "full"
     assert report["datasets"]["gretel_en"]["decisions"]["rows"] == 2

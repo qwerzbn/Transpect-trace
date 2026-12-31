@@ -9,21 +9,21 @@ from .content_dlp import DLPVerdict, _Finding, _RECORD_END, edm_strength
 if TYPE_CHECKING:
     from .collection import CollectedItem
     from .codex_hook_gate import CodexHookGate
+    from .decision_policy import PolicyDecision
 
 
 _BLOCK = re.compile(r"(/(?:messages|(?:response/)?input)/\d+/content(?:/\d+/content)?)/(\d+)(?:/text)?")
 _SEPARATOR = re.compile(r"[ \t,，、|]{1,64}")
-_RANK = {"ALLOW": 0, "REVIEW": 1, "BLOCK": 2}
 
 
 def correlate_records(items: list[CollectedItem], verdicts: list[DLPVerdict | None],
-                      gate: CodexHookGate) -> dict[int, str]:
+                      gate: CodexHookGate) -> dict[int, PolicyDecision]:
     """Recompute links for this wire layout, even when every item is cached.
 
     Only adjacent fields of a single message (and, for a tool, a single
     invocation) are eligible. A missing part, new row or attachment ends it.
     """
-    upgraded: dict[int, str] = {}
+    upgraded: dict[int, PolicyDecision] = {}
     group: list[int] = []
     previous = None
 
@@ -41,12 +41,14 @@ def correlate_records(items: list[CollectedItem], verdicts: list[DLPVerdict | No
         score = edm_strength(facts)
         if score:
             findings.append(_Finding("PII", "EDM_CORROBORATED", score))
-        combined = gate.actionable(DLPVerdict.from_findings(findings))
-        if combined == "ALLOW":
+        combined = gate.evaluate_policy(DLPVerdict.from_findings(findings))
+        if combined.action == "ALLOW":
             return
         # An independently sufficient item is not evidence against a sibling.
-        if any(_RANK[gate.actionable(verdicts[i])] >= _RANK[combined] for i in group):
-            return
+        for i in group:
+            single = gate.evaluate_policy(verdicts[i])
+            if single.action == "BLOCK" and (single.high_confidence or not combined.high_confidence):
+                return
         upgraded.update((i, combined) for i in group)
 
     for i, (item, verdict) in enumerate(zip(items, verdicts, strict=True)):

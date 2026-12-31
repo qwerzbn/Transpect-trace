@@ -209,11 +209,11 @@ def test_history_proof_is_independent_of_item_eviction(route):
     assert _SECRET not in decision.redacted_payload and _FOLLOWUP in decision.redacted_payload
 
 
-def test_review_alone_is_not_authorization_to_delete_history(route):
+def test_lower_confidence_block_does_not_authorize_deleting_history(route):
     engine, make = route
     review = "顾客姓名：张三，地址为虚构市星光区测试路123号"
     first = engine.collector.collect(make("a", review))
-    assert first.action == "REVIEW"
+    assert first.action == "BLOCK"
     assert not engine.collector.cache._denials
     _assert_denied(engine, make("b", review, _FOLLOWUP), "SENSITIVE_OR_AMBIGUOUS_CONTENT")
 
@@ -273,7 +273,7 @@ def test_tool_path_review_before_output_can_recover_only_with_confirmed_output(t
     def request(number):
         return req.model_copy(update={"request_id": number, "payload_utf8": json.dumps(body)})
 
-    assert engine.collector.collect(request("a")).action == "REVIEW"
+    assert engine.collector.collect(request("a")).action == "BLOCK"
     assert not engine.collector.cache._denials
     messages.append({"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": "call_1", "content": _SECRET},

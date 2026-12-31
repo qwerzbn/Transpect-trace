@@ -142,6 +142,26 @@ def test_accepted_generation_starts_one_controller(tmp_path, monkeypatch):
     assert supervisor.state()["overall"] == "NOT_READY"
 
 
+@pytest.mark.parametrize("command", ["stop", "uninstall"])
+def test_claude_shutdown_preserves_the_shared_tool_boundary(command, monkeypatch):
+    monkeypatch.syspath_prepend(str(svc.ROOT / "scripts"))
+    import claude_guard as launcher
+
+    monkeypatch.setattr(svc, "request_claude_stop", lambda: True)
+    monkeypatch.setattr(svc, "read_claude_state", lambda: {"overall": "STOPPED"})
+    monkeypatch.setattr(launcher, "_running", lambda: False)
+    commands = []
+
+    def run(args, **kwargs):
+        commands.append(args)
+        return launcher.subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(launcher.subprocess, "run", run)
+    assert getattr(launcher, command)() == 0
+    assert commands == ([["schtasks", "/Delete", "/F", "/TN", launcher.TASK_NAME]]
+                        if command == "uninstall" else [])
+
+
 def test_disabled_claude_and_limited_snapshot_cannot_install(monkeypatch, capsys):
     monkeypatch.syspath_prepend(str(svc.ROOT / "scripts"))
     import claude_guard as launcher

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes as c
 from ctypes import wintypes as w
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -17,13 +18,16 @@ import struct
 import threading
 import time
 
+from transpect_trace.protect.file_limits import STANDARD_FILE_BYTES, file_byte_limit, file_inspection_seconds
+from transpect_trace.protect.request_budget import request_scope
+
 from .pipe import pipe_security, windows_api
 
 
 SCHEMA = "transpect.desktop.upload.request/1.0"
 REPLY_SCHEMA = "transpect.desktop.upload.decision/1.0"
 MAX_HEADER_BYTES = 8192
-MAX_UPLOAD_BYTES = 16 * 1024 * 1024
+MAX_UPLOAD_BYTES = STANDARD_FILE_BYTES
 DEADLINE_SECONDS = 5.0
 _IDENTIFIER = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 _REFERENCE = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
@@ -89,7 +93,8 @@ def parse_upload_header(data: bytes, *, subject: dict) -> dict:
     if kind == "upload.ready":
         return value
     name = value["filename"]
-    if not isinstance(name, str) or not 1 <= len(name) <= 255 or any(char in name for char in ("/", "\\", "\0")):
+    if (not isinstance(name, str) or not 1 <= len(name) <= 255
+            or any(char in name for char in ("/", "\\", "\0", ":"))):
         raise ValueError("invalid attachment filename")
     if not isinstance(value["body_sha256"], str) or not _SHA256.fullmatch(value["body_sha256"]):
         raise ValueError("invalid upload content hash")
@@ -97,7 +102,9 @@ def parse_upload_header(data: bytes, *, subject: dict) -> dict:
     if not isinstance(length, int) or isinstance(length, bool):
         raise ValueError("invalid upload content length")
     if kind == "upload.bytes":
-        if not 0 < length <= MAX_UPLOAD_BYTES:
+        # A zero-byte file is a well-framed rejection. Record the decision
+        # without parsing the empty input or issuing an approval.
+        if not 0 <= length <= file_byte_limit(name):
             raise ValueError("upload exceeds inspection limit")
     else:
         if length != 0 or not all(isinstance(value[key], str) and _REFERENCE.fullmatch(value[key])
@@ -106,32 +113,74 @@ def parse_upload_header(data: bytes, *, subject: dict) -> dict:
     return value
 
 
-def decide_upload_event(header: dict, payload: bytes, bridge) -> dict:
+def _upload_seconds(header: dict) -> float:
+    if header["kind"] == "upload.bytes":
+        return file_inspection_seconds(header["filename"], header["body_bytes"], DEADLINE_SECONDS)
+    return DEADLINE_SECONDS
+
+
+def decide_upload_event(header: dict, payload: bytes, bridge, *, evidence: dict | None = None) -> dict:
     """The bridge archives and scans before the reply can be ALLOW."""
     decision, reason, approval_id, rules = "deny", "UPLOAD_INSPECTION_FAILED", None, ()
+    if evidence is None:
+        evidence = {}
+    evidence.clear()
     try:
         if len(payload) != header.get("body_bytes", 0):
+            reason = "UPLOAD_INCOMPLETE"
             raise ValueError("incomplete upload payload")
         if header["kind"] == "upload.ready":
             decision, reason = "allow", "UPLOAD_GATE_READY_ACK"
         elif header["kind"] == "upload.bytes":
-            if hashlib.sha256(payload).hexdigest() != header["body_sha256"]:
+            evidence["source_sha256"] = hashlib.sha256(payload).hexdigest()
+            if evidence["source_sha256"] != header["body_sha256"]:
+                reason = "UPLOAD_HASH_MISMATCH"
                 raise ValueError("upload payload hash mismatch")
+            if not payload:
+                reason = "UPLOAD_EMPTY"
+                raise ValueError("empty upload")
             approval = bridge.evaluate_attachment(header["filename"], payload)
             rules = approval.rule_ids
-            if approval.decision == "ALLOW":
+            action = getattr(approval, "actual_action", approval.decision)
+            if action == "ALLOW" and approval.decision == "ALLOW" and approval.approval_id:
                 decision, reason, approval_id = "allow", "APPROVED_FILE_BYTES", approval.approval_id
-            else:
+            elif action == "TIMEOUT":
+                reason = "UPLOAD_DECISION_TIMEOUT"
+            elif action == "BLOCK" and approval.decision == "BLOCK":
                 reason = "CONTENT_OR_FORMAT_DENIED"
+                evidence["content_blocked"] = True
         elif header["kind"] == "upload.reference":
             bridge.bind_reference(header["approval_id"], header["reference_id"],
                                   header["filename"], header["body_sha256"])
             decision, reason = "allow", "APPROVED_REFERENCE_BOUND"
+    except TimeoutError:
+        reason = "UPLOAD_DECISION_TIMEOUT"
     except Exception:
         pass
     return {"schema": REPLY_SCHEMA, "request_id": header["request_id"],
             "decision": decision, "reason": reason, "approval_id": approval_id,
             "rule_ids": list(rules)}
+
+
+def upload_audit_record(header: dict, response: dict, evidence: dict, elapsed_ms: float) -> dict:
+    """Describe a local decision only. Handshakes and bindings aren't file scans."""
+    action = None
+    if header["kind"] == "upload.bytes":
+        if response["reason"] == "UPLOAD_DECISION_TIMEOUT":
+            action = "TIMEOUT"
+        elif response["decision"] == "allow":
+            action = "ALLOW"
+        elif evidence.get("content_blocked"):
+            action = "BLOCK"
+        else:
+            action = "REJECT"
+    return {"kind": header["kind"], "request_id": header["request_id"],
+            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "pid": header["pid"], "elapsed_ms": round(elapsed_ms, 3),
+            "decision": response["decision"], "reason": response["reason"],
+            "actual_action": action, "body_sha256": header.get("body_sha256"),
+            "source_sha256": evidence.get("source_sha256"), "body_bytes": header.get("body_bytes", 0),
+            "matched_rule_ids": response["rule_ids"] if action == "BLOCK" else []}
 
 
 def verify_live_upload_subject(subject: dict, adapter: dict) -> None:
@@ -322,7 +371,8 @@ class DesktopUploadPipe:
                         or peer.value != self.subject["pid"]
                         or not self._alive()):
                     raise ValueError("desktop upload pipe client identity mismatch")
-                deadline = time.monotonic() + DEADLINE_SECONDS
+                started = time.monotonic()
+                deadline = started + DEADLINE_SECONDS
                 size = struct.unpack("<I", self._read(handle, 4, deadline))[0]
                 if not 0 < size <= MAX_HEADER_BYTES:
                     raise ValueError("invalid desktop upload header size")
@@ -330,21 +380,23 @@ class DesktopUploadPipe:
                 if header["request_id"] in self.seen or len(self.seen) >= 10000:
                     raise ValueError("duplicate or excessive upload request ids")
                 self.seen.add(header["request_id"])
+                # Only a validated byte upload can change the local deadline.
+                seconds = _upload_seconds(header)
+                deadline = started + seconds
                 payload = self._read(handle, header.get("body_bytes", 0), deadline)
+                evidence = {}
                 if header["kind"] != "upload.ready" and not self.ready.is_set():
                     response = {"schema": REPLY_SCHEMA, "request_id": header["request_id"],
                                 "decision": "deny", "reason": "UPLOAD_GATE_NOT_READY",
                                 "approval_id": None, "rule_ids": []}
                 else:
-                    response = decide_upload_event(header, payload, self.bridge)
+                    with request_scope(started=started, seconds=seconds, inspection_seconds=seconds):
+                        response = decide_upload_event(header, payload, self.bridge, evidence=evidence)
                     if header["kind"] == "upload.ready":
                         self.ready.set()
                 if time.monotonic() >= deadline:
                     response.update(decision="deny", reason="UPLOAD_DECISION_TIMEOUT", approval_id=None)
-                row = {"kind": header["kind"], "request_id": header["request_id"],
-                       "decision": response["decision"], "reason": response["reason"],
-                       "body_sha256": header.get("body_sha256"), "body_bytes": header.get("body_bytes", 0),
-                       "matched_rule_ids": response["rule_ids"]}
+                row = upload_audit_record(header, response, evidence, (time.monotonic() - started) * 1000)
                 with self.audit.open("a", encoding="utf-8") as stream:
                     stream.write(json.dumps(row, separators=(",", ":")) + "\n")
                     stream.flush()

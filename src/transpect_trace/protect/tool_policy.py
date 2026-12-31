@@ -48,7 +48,7 @@ _STRONG_PATHS = (
     ("gnupg", r"\.gnupg[\\/]"),
     ("ssh_dir", r"\.ssh[\\/](?!known_hosts|config\b|authorized_keys|[^\s'\"]*\.pub\b)[^\s'\"]+"),
 )
-# Usually secret, sometimes a template: denied as REVIEW, so a user can approve.
+# Potential secrets and templates both deny the outbound request when enforced.
 _WEAK_PATHS = (
     ("dotenv", r"\.env(?:\.(?!example\b|sample\b|template\b|dist\b|defaults?\b)[\w-]+)?" + _RIGHT),
     ("key_material", r"[^\s'\"\\/]+\.(?:pem|key|p12|pfx|jks|keystore|ppk|ovpn)" + _RIGHT),

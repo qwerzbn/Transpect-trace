@@ -13,7 +13,8 @@ Key invariants:
 from __future__ import annotations
 
 from collections import OrderedDict
-from contextlib import closing
+from concurrent.futures import Future
+from contextlib import closing, nullcontext
 from array import array
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -23,6 +24,7 @@ import json
 import math
 from pathlib import Path
 import queue
+import secrets
 import re
 import sqlite3
 import threading
@@ -480,6 +482,7 @@ class SemanticInspectionOutcome:
     error: str | None = None
     elapsed_ms: float = 0.0
     chunks_reused: int = 0
+    chunks_incremental: int = 0
 
     @property
     def complete(self) -> bool:
@@ -510,6 +513,7 @@ class SemanticRuntime:
         top_k_lexical: int = 6,
         max_verify_candidates: int = 8,
         embedding_cache_size: int = 16_384,
+        verification_cache_size: int = 32_768,
         hmac_key: bytes | None = None,
         reranker: Reranker | None = None,
         observation_sink: Callable[[dict], None] | None = None,
@@ -539,6 +543,19 @@ class SemanticRuntime:
         self._snapshot_cache: dict[str, SemanticSnapshotHandle] = {}
         self._embedding_cache: OrderedDict[tuple[str, str, str, bytes], list[float]] = OrderedDict()
         self._embedding_cache_size = 0 if self.lexical_only else embedding_cache_size
+        # Separate from vector reuse. Only complete, position-independent
+        # verification evidence is kept here. Never cache a policy decision.
+        if type(verification_cache_size) is not int or verification_cache_size < 0:
+            raise ValueError("invalid semantic verification cache size")
+        self._verification_limit = verification_cache_size
+        self._verification: OrderedDict[tuple, tuple[VerificationResult, ...]] = OrderedDict()
+        self._verification_weight = 0
+        self._token_counts: OrderedDict[tuple, int] = OrderedDict()
+        self._reuse_secret = secrets.token_bytes(32)
+        self._precheck_slot = threading.BoundedSemaphore(1)
+        # One background file precheck can coexist with a foreground review.
+        # Inline fallback when the early lane is busy shares this same bound.
+        self._large_slots = threading.BoundedSemaphore(2)
         self._observation_sink = observation_sink
         self._observation_queue = queue.Queue(maxsize=max(1, observation_queue_size))
         self._observation_max_bytes = observation_max_bytes
@@ -733,6 +750,77 @@ class SemanticRuntime:
                 f"runtime={self.embedder.model_id}@{self.embedder.model_version}"
             )
 
+    def _text_digest(self, text: str) -> bytes:
+        return hmac.digest(self._reuse_secret, text.encode("utf-8", "surrogatepass"), "sha256")
+
+    def _count_tokens(self, text: str) -> int:
+        # Splitting, shrinking and the final coverage pass may count the
+        # very same segment repeatedly. Never retain the tokenizer input.
+        key = (self.embedder.model_id, self.embedder.model_version, self._text_digest(text))
+        with self._lock:
+            cached = self._token_counts.get(key)
+            if cached is not None:
+                self._token_counts.move_to_end(key)
+                return cached
+        count = self.embedder.count_tokens(text)
+        if type(count) is int and count > 0:
+            with self._lock:
+                self._token_counts[key] = count
+                if len(self._token_counts) > self._verification_limit:
+                    self._token_counts.popitem(last=False)
+        return count
+
+    def _verification_scope(self, meta: SnapshotMetadata) -> tuple:
+        return (meta, self.mode, self.enforced_scopes, self.thresholds,
+                self.top_k_lexical, self.top_k_vector, self.max_verify_candidates,
+                self.embedder.model_id, self.embedder.model_version, SEMANTIC_CHUNKER_VERSION)
+
+    def _remember_chunk(self, key: tuple, evidence: tuple[VerificationResult, ...]) -> None:
+        with self._lock:
+            if key in self._verification:
+                return
+            self._verification[key] = evidence
+            self._verification_weight += 1 + len(evidence)
+            while self._verification_weight > self._verification_limit:
+                _, removed = self._verification.popitem(last=False)
+                self._verification_weight -= 1 + len(removed)
+
+    def precheck_text(self, text: str, *, deadline: float,
+                      snapshot_id: str | None = None) -> SemanticInspectionOutcome:
+        """Warm local evidence for explicitly supplied text. This cannot authorize a send."""
+        if self.mode != "enforce":
+            raise ValueError("prechecks require an enforced semantic runtime")
+        return self.inspect_text(text, deadline=deadline, snapshot_id=snapshot_id)
+
+    def start_precheck(self, text: str, *, deadline: float,
+                       snapshot_id: str | None) -> Future | None:
+        """Overlap a long item's semantics with its mandatory deterministic checks.
+
+        No unbounded queue or detached authorization. The caller must await the
+        result under the original deadline, or inspect inline when busy.
+        """
+        # Pure Python lexical checks contend with the rule scanner for the
+        # GIL. They still benefit from file prechecks and incremental reuse.
+        if (self.mode != "enforce" or self.lexical_only or len(text) < 4096
+                or not self._precheck_slot.acquire(False)):
+            return None
+        result = Future()
+
+        def run():
+            try:
+                result.set_result(self.precheck_text(text, deadline=deadline, snapshot_id=snapshot_id))
+            except Exception:
+                result.set_exception(RuntimeError("semantic precheck failed"))
+            finally:
+                self._precheck_slot.release()
+
+        try:
+            threading.Thread(target=run, name="semantic-precheck", daemon=True).start()
+        except RuntimeError:
+            self._precheck_slot.release()
+            return None
+        return result
+
     def inspect_text(
         self,
         text: str,
@@ -744,9 +832,10 @@ class SemanticRuntime:
         began = time.perf_counter()
         deadline = clamp_deadline(deadline)
         chunks = ()
-        chunks_checked = chunks_reused = cache_hits = cache_misses = 0
+        chunks_checked = chunks_reused = chunks_incremental = cache_hits = cache_misses = 0
         resolved_snapshot_id = snapshot_id
         best_per_doc: dict[str, VerificationResult] = {}
+        acquired = False
 
         def check_deadline() -> None:
             if deadline is not None and time.monotonic() >= deadline:
@@ -771,6 +860,7 @@ class SemanticRuntime:
                 chunks_total=len(chunks),
                 chunks_checked=chunks_checked,
                 chunks_reused=chunks_reused,
+                chunks_incremental=chunks_incremental,
                 embedding_cache_hits=cache_hits,
                 embedding_cache_misses=cache_misses,
                 matches=matches,
@@ -782,17 +872,26 @@ class SemanticRuntime:
             check_deadline()
             if not text or not text.strip():
                 return outcome("skipped_empty")
+            if len(text) >= 4096:
+                wait = None if deadline is None else max(0.0, deadline - time.monotonic())
+                acquired = self._large_slots.acquire(timeout=wait)
+                if not acquired:
+                    raise TimeoutError
             check_deadline()
             handle = self.pin_snapshot(snapshot_id)
             meta = handle.metadata
             resolved_snapshot_id = meta.snapshot_id
             check_deadline()
+            # Short one-off prompts and observers do not populate evidence.
+            incremental = (self.mode == "enforce" and self._verification_limit > 0
+                           and len(text) >= 1024 and isinstance(meta, SnapshotMetadata))
+            scope = self._verification_scope(meta) if incremental else None
             chunks = chunk_semantic_text(
                 text,
                 chunk_tokens=meta.chunk_tokens,
                 overlap_tokens=meta.overlap_tokens,
                 max_model_tokens=meta.max_model_tokens,
-                token_counter=self.embedder.count_tokens,
+                token_counter=self._count_tokens if incremental else self.embedder.count_tokens,
                 deadline=deadline,
             )
             check_deadline()
@@ -800,7 +899,8 @@ class SemanticRuntime:
                 raise ValueError("semantic chunker returned no coverage for nonempty text")
 
             def verify_chunk(query: str, qvec: list[float] | array | None,
-                             search: sqlite3.Connection | None = None) -> None:
+                             search: sqlite3.Connection | None) -> tuple[VerificationResult, ...]:
+                verified_matches = []
                 if qvec is None:
                     query_features = extract_lexical_features(query)
                     lex_hits = dict(handle.lexical_search(
@@ -811,7 +911,9 @@ class SemanticRuntime:
                     # Independent dual recall, even when one route finds nothing.
                     vec_hits = dict(handle.vector_search(qvec, top_k=self.top_k_vector, deadline=deadline))
                     check_deadline()
-                    lex_hits = dict(handle.lexical_search(query, top_k=self.top_k_lexical, deadline=deadline))
+                    lex_hits = dict(handle.lexical_search(
+                        query, top_k=self.top_k_lexical, deadline=deadline,
+                        **({"_connection": search} if search is not None else {})))
                     check_deadline()
                     ranked_ids = sorted(
                         dict.fromkeys([*vec_hits, *lex_hits]),
@@ -819,7 +921,7 @@ class SemanticRuntime:
                         reverse=True,
                     )[:self.max_verify_candidates]
                     if not ranked_ids:
-                        return
+                        return ()
                     query_features = extract_chunk_features(query)
                 for cid in ranked_ids:
                     check_deadline()
@@ -843,6 +945,11 @@ class SemanticRuntime:
                         ver = verify_candidate(query_features, indexed.features, cosine_score=cos, **evidence)
                     if ver.classification == "NONE":
                         continue
+                    verified_matches.append(ver)
+                return tuple(verified_matches)
+
+            def merge(evidence: tuple[VerificationResult, ...]) -> None:
+                for ver in evidence:
                     prev = best_per_doc.get(ver.doc_id)
                     if prev is None or (
                         (ver.classification == "SEMANTIC_CORROBORATED", ver.corroboration_score, ver.cosine_score)
@@ -850,33 +957,12 @@ class SemanticRuntime:
                     ):
                         best_per_doc[ver.doc_id] = ver
 
-            # All query-dependent verification uses exact text and this pinned
-            # snapshot. Reuse only after the first full verification. Keep the
-            # query vectors batch-local even when the cross-request LRU is off.
-            verified: set[str] = set()
-            if self.lexical_only:
-                with closing(handle.open_search(deadline)) as search:
-                    for chunk in chunks:
-                        check_deadline()
-                        if chunk.text in verified:
-                            chunks_reused += 1
-                        else:
-                            verify_chunk(chunk.text, None, search)
-                            check_deadline()
-                            verified.add(chunk.text)
-                        chunks_checked += 1
-                return outcome("completed")
-
-            batch_size = 16
-            for start in range(0, len(chunks), batch_size):
-                batch = chunks[start:start + batch_size]
+            def embed_batch(queries):
+                nonlocal cache_hits, cache_misses
                 vectors: dict[str, list[float] | array] = {}
                 pending: dict[str, tuple[str, str, str, bytes]] = {}
-                for chunk in batch:
+                for query in queries:
                     check_deadline()
-                    query = chunk.text
-                    if query in verified or query in pending or query in vectors:
-                        continue
                     key = self._chunk_key(query)
                     with self._lock:
                         cached = self._embedding_cache.get(key)
@@ -911,23 +997,72 @@ class SemanticRuntime:
                                 while len(self._embedding_cache) > self._embedding_cache_size:
                                     self._embedding_cache.popitem(last=False)
 
-                for chunk in batch:
-                    check_deadline()
-                    query = chunk.text
-                    if query in verified:
-                        chunks_reused += 1
-                    else:
-                        verify_chunk(query, vectors[query])
-                        check_deadline()
-                        verified.add(query)
-                    chunks_checked += 1
+                return vectors
 
+            # Match exact text and its two neighbours. Re-chunking an edit
+            # automatically invalidates overlapping or shifted boundaries.
+            digests = [b""]
+            if incremental:
+                for chunk in chunks:
+                    check_deadline()
+                    digests.append(self._text_digest(chunk.text))
+                digests.append(b"")
+            verified: set[str] = set()
+            # Use one read transaction for this request on both backends.
+            connection = (closing(handle.open_search(deadline))
+                          if isinstance(handle, SemanticSnapshotHandle) else nullcontext())
+            with connection as search:
+                for start in range(0, len(chunks), 16):
+                    batch = chunks[start:start + 16]
+                    work = {}
+                    for offset, chunk in enumerate(batch, start):
+                        check_deadline()
+                        query = chunk.text
+                        if query in verified or query in work:
+                            continue
+                        key = evidence = None
+                        if incremental:
+                            key = (scope, digests[offset], digests[offset + 1], digests[offset + 2])
+                            with self._lock:
+                                evidence = self._verification.get(key)
+                                if evidence is not None:
+                                    self._verification.move_to_end(key)
+                        work[query] = key, evidence
+                    vectors = {} if self.lexical_only else embed_batch(
+                        query for query, (_, evidence) in work.items() if evidence is None
+                    )
+                    for chunk in batch:
+                        check_deadline()
+                        query = chunk.text
+                        if query in verified:
+                            chunks_reused += 1
+                        else:
+                            key, evidence = work[query]
+                            if evidence is None:
+                                evidence = verify_chunk(query, vectors.get(query), search)
+                                check_deadline()
+                                if key is not None:
+                                    if self._verification_scope(meta) != scope:
+                                        raise ValueError("semantic policy changed")
+                                    # A retry can resume after the last fully
+                                    # verified chunk, even if a later batch times out.
+                                    self._remember_chunk(key, evidence)
+                            else:
+                                chunks_incremental += 1
+                            merge(evidence)
+                            verified.add(query)
+                        chunks_checked += 1
+            if incremental and self._verification_scope(meta) != scope:
+                raise ValueError("semantic policy changed")
             return outcome("completed")
         except TimeoutError:
             return outcome("timeout", error="semantic inspection deadline exceeded")
         except Exception as error:
             # Backends may include input text in their exception messages.
             return outcome("error", error=f"semantic inspection failed ({type(error).__name__})")
+        finally:
+            if acquired:
+                self._large_slots.release()
 
     def scope_enforced(self, scopes: Iterable[str]) -> bool:
         if self.mode != "enforce":

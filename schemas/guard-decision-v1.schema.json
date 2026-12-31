@@ -45,7 +45,7 @@
     "redacted_payload": {
       "anyOf": [
         {
-          "maxLength": 18000000,
+          "maxLength": 36000000,
           "type": "string"
         },
         {

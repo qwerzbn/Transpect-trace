@@ -22,7 +22,11 @@ from transpect_trace.guard.detection import inspection_text
 from transpect_trace.guard.policy import GuardDecision
 from transpect_trace.observe.semantics import decoded_tool_arguments, parse_request_json
 from .archive import ArchiveReceipt, EncryptedRequestArchive, MAX_SNAPSHOT_BYTES
-from .content_dlp import ContentDLPEngine, DLPVerdict
+from .codex_hook_gate import disabled_context_categories
+from .content_dlp import ContentDLPEngine, DLPVerdict, inspect_captured_text, is_document_text
+from .decision_policy import evaluate_policy
+from .file_limits import file_byte_limit, file_inspection_seconds
+from .request_budget import DEFAULT_REQUEST_LIMITS, clamp_deadline, request_scope
 
 
 _REFERENCE = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
@@ -38,6 +42,8 @@ _INLINE_MIME = frozenset((
 _ANY_DATA_URL = re.compile(r"data:[^\s,]{0,1024},", re.I)
 _ATTACHMENT_TYPES = frozenset(("input_file", "file", "input_image", "image_url", "input_audio"))
 _FILE_KEYS = frozenset(("file_id", "file_data", "file_url", "file_path", "image_url", "image_base64"))
+_MESSAGE_FIELDS = frozenset(("input", "content", "text", "output", "prompt", "message",
+                             "instructions", "system"))
 _UNVERIFIED_HISTORY_KEYS = frozenset(("previous_response_id", "conversation_id", "conversation"))
 _SENSITIVE_FIELD = re.compile(r"(?i)(?:password|passwd|api[_-]?key|secret|access[_-]?token|client_secret|credential|密钥|口令)")
 _WIRE_MESSAGE_ID = re.compile(
@@ -62,9 +68,11 @@ def _nested_field_context(value: object) -> str:
         item, sensitive_parent = stack.pop()
         if isinstance(item, dict):
             for key, child in item.items():
-                # JSON keys are bytes on the wire even if the value is a map.
-                parts.append(key)
-                size += len(key.encode("utf-8")) + 1
+                # Keep keys visible without turning a field named
+                # "confidential" into a standalone document heading.
+                part = "key=" + key
+                parts.append(part)
+                size += len(part.encode("utf-8")) + 1
                 parent = key if _SENSITIVE_FIELD.search(key) else sensitive_parent
                 stack.append((child, parent))
         elif isinstance(item, list):
@@ -141,6 +149,16 @@ class AttachmentApproval:
     decision: str
     reason: str
     rule_ids: tuple[str, ...]
+    inspection_failure: str | None = None
+
+    @property
+    def actual_action(self) -> str:
+        """Keep the four audit outcomes separate from the binary release gate."""
+        if self.inspection_failure == "DECISION_DEADLINE_EXCEEDED":
+            return "TIMEOUT"
+        if self.inspection_failure or self.decision not in ("ALLOW", "BLOCK"):
+            return "REJECT"
+        return self.decision
 
 
 @dataclass(frozen=True)
@@ -159,11 +177,21 @@ class DesktopDLPBridge:
         self.subject = subject
         self.archive = archive
         self.dlp = dlp or ContentDLPEngine()
+        self._disabled_categories = disabled_context_categories()
         self.policy = SimpleNamespace(version=policy_version)
         self._pending: dict[str, AttachmentApproval] = {}
         self._references: dict[str, _ApprovedReference] = {}
         self._lock = threading.RLock()
         self._next_reference_expiry: datetime | None = None
+
+    def _allows(self, verdict: DLPVerdict) -> bool:
+        # The desktop bridge enforces all other detector categories, including
+        # registered classes and evidence that is advisory on the coding hook.
+        if not self._disabled_categories.intersection(verdict.categories):
+            return verdict.decision == "ALLOW" and not verdict.inspection_failure
+        enforced = frozenset(category for category, _, _ in verdict.evidence) - self._disabled_categories
+        return evaluate_policy(verdict, (), mode="enforce", enforced_categories=enforced,
+                               advisory_rule_ids=frozenset()).authorized
 
     @classmethod
     def from_registration(cls, subject: dict, archive: EncryptedRequestArchive,
@@ -194,17 +222,30 @@ class DesktopDLPBridge:
     def evaluate_attachment(self, filename: str, data: bytes) -> AttachmentApproval:
         """Called by the *actual upload* Hook on the exact bytes it will send."""
         if (not isinstance(filename, str) or not 1 <= len(filename) <= 255
-                or any(char in filename for char in ("/", "\\", "\0"))):
+                or any(char in filename for char in ("/", "\\", "\0", ":"))):
             raise ValueError("invalid attachment filename")
+        if not isinstance(data, bytes) or not 0 < len(data) <= file_byte_limit(filename):
+            raise ValueError("invalid attachment size")
         self._retention_check()
         with self._lock:
             if len(self._pending) >= MAX_PENDING_APPROVALS:
                 raise ValueError("pending upload approval capacity reached")
-        receipt = self.archive.save("attachment", data)
-        verdict = self.dlp.inspect_file_bytes(filename, data)
-        approval = AttachmentApproval(uuid4().hex, filename, receipt, verdict.decision,
-                                      verdict.reason, verdict.rule_ids)
-        if verdict.decision == "ALLOW":
+        seconds = file_inspection_seconds(filename, len(data), data=data)
+        timings: dict = {}
+        with request_scope(seconds=seconds, inspection_seconds=seconds) as budget:
+            budget.check()
+            receipt = self.archive.save("attachment", data, filename=filename)
+            budget.check()
+            try:
+                verdict = self.dlp.inspect_file_bytes(filename, data, timings=timings)
+            except TypeError:
+                verdict = self.dlp.inspect_file_bytes(filename, data)
+            allowed = self._allows(verdict)
+            budget.check()
+        reason = "REQUIRED_CHECKS_COMPLETE" if allowed and verdict.decision != "ALLOW" else verdict.reason
+        approval = AttachmentApproval(uuid4().hex, filename, receipt, "ALLOW" if allowed else "BLOCK",
+                                      reason, verdict.rule_ids, verdict.inspection_failure)
+        if allowed:
             with self._lock:
                 self._expire_pending_locked(datetime.now(timezone.utc))
                 if len(self._pending) >= MAX_PENDING_APPROVALS:
@@ -260,7 +301,7 @@ class DesktopDLPBridge:
         self.archive.save("attachment", raw)
         return self.dlp.inspect_file_bytes(name, raw)
 
-    def _attachments(self, value: object) -> tuple[object, list[DLPVerdict]]:
+    def _attachments(self, value: object, *, document_deadline: float) -> tuple[object, list[DLPVerdict]]:
         """Replace only attachment bytes while retaining their visible metadata."""
         verdicts: list[DLPVerdict] = []
         nodes = 0
@@ -276,6 +317,13 @@ class DesktopDLPBridge:
                         for child in item]
             if isinstance(item, str) and _ANY_DATA_URL.search(item):
                 raise ValueError("untyped inline file content")
+            if (isinstance(item, str) and path and path[-1] in _MESSAGE_FIELDS
+                    and is_document_text(item)):
+                # Keep the original string in the full request pass, and
+                # inspect the document view under one shared time limit.
+                if time.monotonic() >= document_deadline:
+                    raise TimeoutError("desktop document inspection deadline")
+                verdicts.append(inspect_captured_text(self.dlp, item, deadline=document_deadline))
             if not isinstance(item, dict):
                 return item
             if tool_schema:
@@ -379,18 +427,20 @@ class DesktopDLPBridge:
                 raise ValueError("model request messages shape unavailable")
             # Inspect the entire serialized message, including WSS envelope
             # fields outside `response`; those bytes also cross the wire.
-            redacted, attachments = self._attachments(value)
+            document_deadline = clamp_deadline(began + DEFAULT_REQUEST_LIMITS.inspection_seconds)
+            redacted, attachments = self._attachments(value, document_deadline=document_deadline)
             scored = _protocol_metadata_view(redacted)
             arguments = decoded_tool_arguments(value)
             for original, decoded in arguments.items():
-                cleaned, extra = self._attachments({"arguments": decoded})
+                cleaned, extra = self._attachments({"arguments": decoded}, document_deadline=document_deadline)
                 arguments[original] = cleaned["arguments"]
                 attachments.extend(extra)
-            text = inspection_text(scored, decoded_strings=arguments) + "\n" + _nested_field_context(scored)
+            text = inspection_text(scored, decoded_strings=arguments, line_fields=_MESSAGE_FIELDS)
+            text += "\n" + _nested_field_context(scored)
             if arguments:
                 text += "\n" + _nested_field_context(list(arguments.values()))
             verdict = self.dlp.inspect_text(text)
-            if verdict.decision != "ALLOW" or any(item.decision != "ALLOW" for item in attachments):
+            if not self._allows(verdict) or any(not self._allows(item) for item in attachments):
                 reason = "SENSITIVE_OR_UNINSPECTABLE_CONTENT"
             else:
                 reason = "REQUIRED_CHECKS_COMPLETE"

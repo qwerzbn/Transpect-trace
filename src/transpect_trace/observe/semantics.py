@@ -132,15 +132,16 @@ def _json(raw: str):
     return value
 
 
-def parse_json_bytes(raw: bytes):
+def parse_json_bytes(raw: bytes, *, max_bytes: int | None = None):
     """Read a bounded UTF-8 JSON payload without encoding auto-detection."""
-    if len(raw) > BODY_LIMIT:
+    limit = BODY_LIMIT if max_bytes is None else max_bytes
+    if len(raw) > limit:
         raise CoverageGap("body_limit")
     return _json(raw.decode("utf-8"))
 
 
-def parse_request_json(raw: bytes) -> dict:
-    value = parse_json_bytes(raw)
+def parse_request_json(raw: bytes, *, max_bytes: int | None = None) -> dict:
+    value = parse_json_bytes(raw, max_bytes=max_bytes)
     if not isinstance(value, dict):
         raise ValueError("request object required")
     return value
@@ -213,10 +214,16 @@ class _RequestJSON:
     and neither a caller-supplied dictionary nor a digest can skip validation.
     """
     raw: bytes
+    max_bytes: int | None = None
 
     @cached_property
     def body(self) -> dict:
-        return parse_request_json(self.raw)
+        limit = BODY_LIMIT if self.max_bytes is None else self.max_bytes
+        if len(self.raw) > limit:
+            raise CoverageGap("body_limit")
+        if limit == BODY_LIMIT or len(self.raw) <= BODY_LIMIT:
+            return parse_request_json(self.raw)
+        return parse_request_json(self.raw, max_bytes=limit)
 
     @cached_property
     def sha256(self) -> str:
@@ -244,11 +251,12 @@ def _extract_request(document: _RequestJSON, *, observation_id: str, capture_sou
     if completeness != "complete":
         result.limitations.append("request_boundary_not_complete")
     try:
-        if len(document.raw) > BODY_LIMIT:
+        limit = BODY_LIMIT if document.max_bytes is None else document.max_bytes
+        if len(document.raw) > limit:
             raise CoverageGap("body_limit")
         decoded = decode_body(document.raw, content_encoding)
         result.encoding_state = "identity" if content_encoding.strip().lower() in {"", "identity"} else "decoded"
-        payload = document if decoded is document.raw else _RequestJSON(decoded)
+        payload = document if decoded is document.raw else _RequestJSON(decoded, max_bytes=document.max_bytes)
         result.decoded_body_sha256 = payload.sha256
         value = payload.body
         if "input" in value and "messages" in value:

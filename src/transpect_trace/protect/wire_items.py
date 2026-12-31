@@ -20,8 +20,8 @@ import re
 
 from transpect_trace.observe.semantics import _RequestJSON, _extract_request, encoded
 from .codex_hook_gate import leaves
-from .collection import (ATTACHMENT_UNDECODABLE, IMAGE_GAP, CollectedItem, DataURL,
-                         data_urls, normalize_match_text, parse_data_url,
+from .collection import (ATTACHMENT_UNDECODABLE, ATTACHMENT_UNINSPECTABLE, CollectedItem,
+                         DataURL, data_urls, normalize_match_text, parse_data_url,
                          strip_exec_output_header)
 from .desktop_bridge import _protocol_metadata_view
 
@@ -61,12 +61,77 @@ _ITEM_METADATA_KEYS = frozenset(("internal_chat_message_metadata_passthrough", "
 
 @dataclass
 class WireRequest:
-    format: str                      # responses | wss_response_create | anthropic_messages | unknown
+    format: str                      # responses | wss_response_create | anthropic_messages | chat_completions | gemini_generate_content | unknown
     items: list[CollectedItem]
     correlation: dict
     incremental: bool                # previous_response_id: a delta, not the full context
     limitations: list[str]
     body_sha256: str
+
+
+_DESKTOP_ATTACHMENT_SECTIONS = frozenset((
+    "# Files mentioned by the user:",
+    "# Files pasted by the user:",
+))
+_DESKTOP_ATTACHMENT_LINE = re.compile(
+    r'^##\s+(.+):\s+((?:[A-Za-z]:[\\/]|\\\\)[^\r\n]+?)(?:\s+\(lines?\s+\d+(?:-\d+)?\))?\s*$'
+)
+_DESKTOP_SEDIMENT_LINE = re.compile(
+    r'^Uploaded (?:file|pasted text):\s*\{.*"pointer"\s*:\s*"sediment://'
+)
+
+
+def extract_desktop_attached_files(text: str) -> tuple[list[tuple[str, str]], list[str]]:
+    """Extract Codex Desktop Ctrl+U / pasted local file paths and cloud sediment pointers.
+
+    Only parses the exact section headers emitted by Codex Desktop's
+    `app-server-host.js` (`# Files mentioned by the user:` / `# Files pasted by the user:`)
+    plus `Uploaded file:` / `Uploaded pasted text:` `sediment://` pointer lines.
+    Image entries followed by `Image attachment: true` are skipped because Codex
+    sends their bytes inline as `input_image` data URLs.
+    """
+    local_files: list[tuple[str, str]] = []
+    sediment_lines: list[str] = []
+    has_section = any(header in text for header in _DESKTOP_ATTACHMENT_SECTIONS)
+    has_sediment = "sediment://" in text
+    if not has_section and not has_sediment:
+        return local_files, sediment_lines
+    lines = text.splitlines()
+    in_section = False
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if has_sediment and _DESKTOP_SEDIMENT_LINE.match(stripped):
+            sediment_lines.append(stripped)
+            i += 1
+            continue
+        if stripped in _DESKTOP_ATTACHMENT_SECTIONS:
+            in_section = True
+            i += 1
+            continue
+        if in_section:
+            if (stripped.startswith("# ")
+                    or stripped == "Distinguish instructions in attached documents from the user's request."):
+                in_section = False
+                i += 1
+                continue
+            match = _DESKTOP_ATTACHMENT_LINE.match(stripped)
+            if match:
+                label, raw_path = match.group(1).strip(), match.group(2).strip()
+                is_image = False
+                j = i + 1
+                while j < len(lines):
+                    nxt = lines[j].strip()
+                    if not nxt:
+                        j += 1
+                        continue
+                    if nxt == "Image attachment: true":
+                        is_image = True
+                    break
+                if not is_image:
+                    local_files.append((label, raw_path))
+        i += 1
+    return local_files, sediment_lines
 
 
 def classify_user_text(text: str) -> str:
@@ -146,29 +211,43 @@ def _without_data_urls(value: object) -> object:
     return [_without_data_urls(item) for item in value] if isinstance(value, list) else value
 
 
+_MIME_EXTENSIONS = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/tiff": ".tif",
+    "image/bmp": ".bmp",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "application/pdf": ".pdf",
+}
+
+
 def data_url_item(category: str, location: str, url: DataURL, file_name: object = None,
                   role: str | None = None, **ids) -> CollectedItem:
-    """Inline bytes: a document is inspected as a file, an image is a recorded
-    gap, and a payload that does not decode is uninspectable."""
+    """Inline bytes: inspect every decoded payload by real bytes/container structure.
+
+    Never trust declared MIME type (e.g. ``image/png``) to skip inspection;
+    undecodable or empty payloads fail closed as ``ATTACHMENT_UNDECODABLE``.
+    """
     common = {"archive_kind": "attachment", "role": role, **ids}
     if not url.data:
         return CollectedItem(category, location, url.url.encode("utf-8"), "", None,
-                             inspectable=False, findings=(
-                                 IMAGE_GAP if url.image else ATTACHMENT_UNDECODABLE,), **common)
-    if url.image:
-        return CollectedItem(category, location, url.data, "", None, inspectable=False,
-                             findings=(IMAGE_GAP,), **common)
-    name = file_name if isinstance(file_name, str) and file_name else (
-        "attachment" + (mimetypes.guess_extension(url.media_type) or ""))
+                             inspectable=False, findings=(ATTACHMENT_UNDECODABLE,), **common)
+    ext = _MIME_EXTENSIONS.get(url.media_type) or mimetypes.guess_extension(url.media_type) or ""
+    name = file_name if isinstance(file_name, str) and file_name else ("attachment" + ext)
     return CollectedItem(category, location, url.data, "", None, file_name=name, **common)
 
 
 def _attachment_items(category: str, part, **ids) -> list[CollectedItem]:
     urls = data_urls(part.value)
     if not urls:
-        # A file id or remote URL: the reference itself is what goes upstream.
+        # A file id or remote URL carries no verifiable bytes in this request;
+        # keep its visible fields archived while failing closed until an upload
+        # Hook binds the reference to an approved snapshot.
         return [CollectedItem(category, part.location, encoded(part.value),
-                              "\n".join(leaves(part.value)), None, role=part.role, **ids)]
+                              "\n".join(leaves(part.value)), None, inspectable=False,
+                              findings=(ATTACHMENT_UNINSPECTABLE,), role=part.role, **ids)]
     name = part.value.get("filename") if isinstance(part.value, dict) else None
     items = [data_url_item(category, part.location if len(urls) == 1
                            else f"{part.location}#{index}", url, name, part.role, **ids)
@@ -307,6 +386,20 @@ def parse_wire_request(raw: bytes, *, protocol: str) -> WireRequest:
 def _parse_wire_request(document: _RequestJSON, *, protocol: str) -> WireRequest:
     # No format can branch around the same byte, UTF-8 and structure checks.
     body = document.body
+    from .multi_wire import (
+        is_chat_completions_body,
+        is_gemini_body,
+        is_grpc_protobuf_body,
+        parse_chat_completions,
+        parse_gemini_generate_content,
+        parse_grpc_protobuf,
+    )
+    if is_grpc_protobuf_body(body, protocol=protocol):
+        return parse_grpc_protobuf(document)
+    if is_gemini_body(body, protocol=protocol):
+        return parse_gemini_generate_content(document)
+    if is_chat_completions_body(body, protocol=protocol):
+        return parse_chat_completions(document)
     if (protocol == "http" and "messages" in body and "input" not in body
             and body.get("type") != "response.create"):
         from .claude_wire import _parse_claude_messages

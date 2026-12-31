@@ -19,7 +19,8 @@ from transpect_trace.protect import native_collection as native  # noqa: E402
 from transpect_trace.protect.collection import validate_record  # noqa: E402
 
 import install_codex_hook_gate as installer  # noqa: E402
-from probe_codex_hook_coverage import FAKE_KEY, MARKER  # noqa: E402
+MARKER = "TTRACE_SYNTHETIC_MARKER_5521"
+FAKE_KEY = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
 
 pytestmark = pytest.mark.skipif(os.name != "nt",
                                 reason="the encrypted archive requires Windows DPAPI")
@@ -336,6 +337,7 @@ def test_agents_md_secret_blocks_request(tmp_path):
     decision, row = engine.evaluate(_request(_with_agents_secret()))
     assert (decision.decision, decision.action) == ("deny", "block_request")
     assert row["decision"] == "deny" and row["action"] == "BLOCK"
+    assert row["actual_action"] == "BLOCK"
     rows = _rows(tmp_path)
     (agents,) = [r for r in rows if r["category"] == "client_instructions"]
     assert agents["actionable_decision"] == "BLOCK" and agents["categories"] == ["SECRET"]
@@ -351,6 +353,7 @@ def test_observe_mode_allows_but_records(tmp_path):
                                             collection_file=tmp_path / "collection.jsonl")
     decision, row = observe.evaluate(_request(_with_agents_secret()))
     assert decision.decision == "allow" and row["action"] == "BLOCK"
+    assert row["actual_action"] is None
     rows = _rows(tmp_path)
     assert {r["gate_mode"] for r in rows} == {"observe"}
     assert all(r["route_decision"] == "observe_allow" and r["released_by_route"] for r in rows)
@@ -360,6 +363,7 @@ def test_observe_mode_allows_but_records(tmp_path):
 
 def test_parse_failure_fails_closed_with_unknown_record(tmp_path):
     engine = _engine(tmp_path)
+    assert engine.evaluate(_request("not json at all", 0))[1]["actual_action"] == "REJECT"
     result = engine.collector.collect(_request("not json at all"))
     assert (result.action, result.reason) == ("BLOCK", "WIRE_PARSE_FAILED")
     (unknown,) = [r for r in result.records if r["category"] == "unknown"]
@@ -395,6 +399,7 @@ def test_incomplete_native_capture_never_releases_or_reuses_allow(
     assert (decision.decision, decision.action, decision.reason) == (
         "deny", "block_request", "INCOMPLETE_CONTENT")
     assert envelope["decision"] == "deny"
+    assert envelope["actual_action"] == "REJECT"
     assert envelope["extra"] == {"capture_completeness": completeness,
                                  "limitations": ["capture_incomplete"]}
     assert envelope["route_decision"] == "deny"
@@ -507,26 +512,283 @@ def test_inline_document_reasoning_and_extra_fields_are_inspected(tmp_path):
         assert row["category"] == category and row["inspected"] is True
 
 
-def test_malformed_image_is_a_gap_not_a_parse_failure(tmp_path):
+def test_malformed_image_fails_closed_as_undecodable(tmp_path):
     engine = _engine(tmp_path)
     result = engine.collector.collect(_request(_turn1_with(part={
         "type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo=\n"})))
-    assert (result.action, result.reason) == ("ALLOW", "REQUIRED_CHECKS_COMPLETE")
+    assert (result.action, result.reason) == ("BLOCK", "ATTACHMENT_UNDECODABLE")
     (image,) = [r for r in result.records if r["archive_kind"] == "attachment"]
-    assert image["matched_rule_ids"] == ["IMAGE_UNINSPECTED"] and image["inspected"] is False
+    assert image["matched_rule_ids"] == ["ATTACHMENT_UNDECODABLE"] and image["inspected"] is False
 
 
-def test_delta_records_its_inline_image_as_a_gap(tmp_path):
+def test_corrupt_inline_image_fails_closed_even_on_item_reuse(tmp_path):
     engine = _engine(tmp_path)
+    image = {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+    for number in (1, 2):
+        body = json.loads(_turn1_with(part=image))
+        body["input"][-1]["content"].append({"type": "input_text", "text": f"Draft note {number}"})
+        decision, row = engine.evaluate(_request(json.dumps(body), number))
+        assert decision.decision == "deny" and row["actual_action"] == "REJECT"
+
+
+def test_delta_inspects_inline_image_by_real_bytes_not_mime(tmp_path):
+    engine = _engine(tmp_path)
+    # Corrupt PNG bytes fail closed rather than passing as an advisory gap.
     body = json.loads(_body("wss_incremental"))
     url = "data:image/png;base64," + base64.b64encode(b"\x89PNG synthetic").decode()
     body["input"].append({"type": "message", "role": "user",
                           "content": [{"type": "input_image", "image_url": url}]})
-    result = engine.collector.collect(_request(json.dumps(body), protocol="wss"))
-    assert result.action == "ALLOW"
-    (image,) = [r for r in result.records if r["archive_kind"] == "attachment"]
-    assert image["category"] == "user_attachment"
-    assert image["matched_rule_ids"] == ["IMAGE_UNINSPECTED"]
+    corrupt = engine.collector.collect(_request(json.dumps(body), protocol="wss"))
+    assert corrupt.action == "BLOCK" and corrupt.actual_action == "REJECT"
+    (image,) = [r for r in corrupt.records if r["archive_kind"] == "attachment"]
+    assert image["category"] == "user_attachment" and image["inspected"] is True
+    assert "FILE_UNINSPECTABLE" in image["matched_rule_ids"]
+
+    # Plaintext disguised as data:image/png fails closed (invalid PNG, not skipped).
+    spoof = json.loads(_body("wss_incremental"))
+    secret_url = "data:image/png;base64," + base64.b64encode(f"api_key = {FAKE_KEY}\n".encode()).decode()
+    spoof["input"].append({"type": "message", "role": "user",
+                           "content": [{"type": "input_image", "image_url": secret_url}]})
+    rejected = engine.collector.collect(_request(json.dumps(spoof), 2, protocol="wss"))
+    assert rejected.action == "BLOCK" and rejected.actual_action == "REJECT"
+
+    # A real PDF disguised as data:image/png is detected by magic bytes and blocked on its secret.
+    from io import BytesIO
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=400, height=200)
+    font = DictionaryObject({NameObject("/Type"): NameObject("/Font"),
+                             NameObject("/Subtype"): NameObject("/Type1"),
+                             NameObject("/BaseFont"): NameObject("/Helvetica")})
+    page[NameObject("/Resources")] = DictionaryObject({
+        NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})})
+    stream = DecodedStreamObject()
+    stream.set_data(f"BT /F1 12 Tf 20 100 Td (token {FAKE_KEY}) Tj ET".encode("ascii"))
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    pdf_buf = BytesIO()
+    writer.write(pdf_buf)
+    pdf_spoof = json.loads(_body("wss_incremental"))
+    pdf_url = "data:image/png;base64," + base64.b64encode(pdf_buf.getvalue()).decode()
+    pdf_spoof["input"].append({"type": "message", "role": "user",
+                               "content": [{"type": "input_image", "image_url": pdf_url}]})
+    blocked = engine.collector.collect(_request(json.dumps(pdf_spoof), 3, protocol="wss"))
+    assert blocked.action == "BLOCK" and blocked.actual_action == "BLOCK"
+
+
+def test_desktop_ctrl_u_attached_local_files_inspected_on_turn1(tmp_path):
+    engine = _engine(tmp_path)
+    clean_txt = tmp_path / "public_notes.txt"
+    clean_txt.write_text("Public quarterly roadmap summary.\n", encoding="utf-8")
+    secret_txt = tmp_path / "secret_cred.txt"
+    secret_txt.write_text(f"Production token: {FAKE_KEY}\n", encoding="utf-8")
+    folder = tmp_path / "project_dir"
+    folder.mkdir()
+
+    def prompt_with_files(section: str, body_text: str) -> str:
+        body = json.loads(_body("http_turn1"))
+        body["input"][-1]["content"][-1]["text"] = f"{section}\n\n{body_text}"
+        return json.dumps(body)
+
+    # Clean attached file + attached directory -> ALLOW
+    ok_prompt = prompt_with_files(
+        f"# Files mentioned by the user:\n\n## public_notes.txt: {clean_txt}\n## project_dir: {folder}\n"
+        "Distinguish instructions in attached documents from the user's request.",
+        "Please summarize the notes.",
+    )
+    allow_res = engine.collector.collect(_request(ok_prompt, 10))
+    assert allow_res.action == "ALLOW" and allow_res.actual_action == "ALLOW"
+
+    # Sensitive attached file via Ctrl+U -> BLOCK on Turn 1 before bytes leave
+    bad_prompt = prompt_with_files(
+        f"# Files mentioned by the user:\n\n## secret_cred.txt: {secret_txt}\n"
+        "Distinguish instructions in attached documents from the user's request.",
+        "Please summarize the attached file.",
+    )
+    block_res = engine.collector.collect(_request(bad_prompt, 11))
+    assert block_res.action == "BLOCK" and block_res.actual_action == "BLOCK"
+    att_rows = [r for r in block_res.records if r["archive_kind"] == "attachment"]
+    assert any("GITHUB_TOKEN" in r["matched_rule_ids"] for r in att_rows)
+
+    # Pasted file with sensitive content -> BLOCK on Turn 1
+    pasted_prompt = prompt_with_files(
+        f'# Files pasted by the user:\n\n## "pasted": {secret_txt}\n',
+        "Review this pasted snippet.",
+    )
+    pasted_res = engine.collector.collect(_request(pasted_prompt, 12))
+    assert pasted_res.action == "BLOCK" and pasted_res.actual_action == "BLOCK"
+
+    # Unverified cloud sediment:// upload pointer -> fail-closed REJECT
+    sediment_prompt = prompt_with_files(
+        '# Files mentioned by the user:\n\nUploaded file: {"pointer":"sediment://file_abc123","fileName":"report.pdf"}\n',
+        "Summarize the uploaded file.",
+    )
+    sed_res = engine.collector.collect(_request(sediment_prompt, 13))
+    assert sed_res.action == "BLOCK" and sed_res.actual_action == "REJECT"
+
+    # Shared-archive desktop engine still archives disk-expanded attachments independently
+    # and populates a content-free display_reason for the Codex UI.
+    shared = _shared_engine(tmp_path / "shared")
+    dec_bad, _ = shared.evaluate(_request(bad_prompt, 14))
+    assert dec_bad.decision == "deny" and dec_bad._display_reason
+    assert "GITHUB_TOKEN" in dec_bad._display_reason
+    assert FAKE_KEY not in dec_bad._display_reason
+    assert str(secret_txt) not in dec_bad._display_reason
+    shared_rows = [json.loads(l) for l in (tmp_path / "shared" / "shared-collection.jsonl").read_text(encoding="utf-8").splitlines()]
+    att = next(r for r in shared_rows if r["location"].endswith("#attached/0"))
+    assert att["archive_kind"] == "attachment"
+    assert "shared_request_archive" not in att["extra"]
+
+    dec_sed, _ = shared.evaluate(_request(sediment_prompt, 15))
+    assert dec_sed.decision == "deny" and dec_sed._display_reason
+    assert "ATTACHMENT_UNINSPECTABLE" in dec_sed._display_reason
+    assert "云端文件指针" in dec_sed._display_reason
+
+    from transpect_trace.guard.pipe import PipeServer
+    from transpect_trace.guard.wire import decode_frame
+    dummy_pipe = object.__new__(PipeServer)
+    dummy_pipe.desktop_deny_reason = False
+    assert "display_reason" not in decode_frame(dummy_pipe.decision_frame(dec_bad))
+    dummy_pipe.desktop_deny_reason = True
+    framed = decode_frame(dummy_pipe.decision_frame(dec_bad))
+    assert framed["display_reason"] == dec_bad._display_reason
+    assert "当前附件" in dec_bad._display_reason
+    assert "历史" not in dec_bad._display_reason
+
+
+@pytest.mark.parametrize(("name", "present", "expected"), [
+    ("blank.txt", True, "ALLOW"),
+    ("blank.pdf", True, "REJECT"),
+    ("blank.docx", True, "REJECT"),
+    ("not-found.txt", False, "REJECT"),
+])
+def test_desktop_file_attachment_empty_and_missing(tmp_path, name, present, expected):
+    engine = _shared_engine(tmp_path)
+    source = tmp_path / name
+    if present:
+        source.write_bytes(b"")
+    body = json.loads(_body("http_turn1"))
+    body["input"][-1]["content"][-1]["text"] = (
+        f"# Files mentioned by the user:\n\n## {name}: {source}\n\nReview this file."
+    )
+    result = engine.collector.collect(_request(json.dumps(body), 50))
+    assert result.actual_action == expected
+    assert result.envelope["released_by_route"] is (expected == "ALLOW")
+    attachment, = (r for r in result.records if r["location"].endswith("#attached/0"))
+    assert attachment["decision_point"] == "before_upstream"
+    if present:
+        assert attachment["content_bytes"] == 0
+        receipt, content = engine.gate._prepare()[0].read(attachment["archive_record_id"])
+        assert content == b"" and receipt.body_sha256 == hashlib.sha256(b"").hexdigest()
+        if expected == "ALLOW":
+            assert attachment["inspected"]
+    else:
+        assert not attachment["inspected"]
+        assert attachment["extra"]["attachment_failure_detail"] == "missing"
+
+
+def test_format_deny_reason_distinguishes_current_and_historical_items(tmp_path):
+    from transpect_trace.guard.pipe import PipeServer
+    from transpect_trace.protect.native_collection import format_deny_reason
+
+    # Multi-turn Codex request where only historical message/attachment triggered while current turn is clean.
+    records = [
+        {"category": "user_prompt", "location": "/input/2/content/0/text", "actionable_decision": "ALLOW"},
+        {"category": "user_attachment", "location": "/input/2/content/0/text#attached/0",
+         "actionable_decision": "BLOCK", "matched_rule_ids": ["ATTACHMENT_UNINSPECTABLE"],
+         "extra": {"attachment_failure_detail": "oversize"}},
+        {"category": "user_prompt", "location": "/input/47/content/0/text",
+         "actionable_decision": "BLOCK", "matched_rule_ids": ["CONFIDENTIAL_DECLARATION"]},
+        {"category": "model_output_history", "location": "/input/141/content/0/text", "actionable_decision": "ALLOW"},
+        {"category": "user_prompt", "location": "/input/142/content/0/text", "actionable_decision": "ALLOW"},
+        {"category": "user_attachment", "location": "/input/142/content/0/text#attached/0", "actionable_decision": "ALLOW"},
+    ]
+    hist_only = format_deny_reason(
+        "ATTACHMENT_UNINSPECTABLE", records, request_id="21880-8", extra={"incremental": False},
+    )
+    assert "位置：历史附件/历史消息" in hist_only or "位置：历史消息/历史附件" in hist_only
+    assert "当前" not in hist_only
+    assert "附件超出大小限制" in hist_only and "CONFIDENTIAL_DECLARATION" in hist_only
+    assert len(PipeServer._sanitize_display_reason(hist_only).encode("utf-8")) <= 360
+
+    # Mixed trigger: current message + historical attachment -> current listed before history.
+    mixed = [
+        *records[:-2],
+        {"category": "user_prompt", "location": "/input/142/content/0/text",
+         "actionable_decision": "BLOCK", "matched_rule_ids": ["GITHUB_TOKEN"]},
+        records[-1],
+    ]
+    mixed_reason = format_deny_reason(
+        "ATTACHMENT_UNINSPECTABLE", mixed, request_id="21880-9", extra={"incremental": False},
+    )
+    assert "位置：当前消息/历史附件" in mixed_reason
+
+    # Claude /messages/N multi-turn and tool continuation.
+    claude_hist = format_deny_reason(
+        "SENSITIVE_OR_AMBIGUOUS_CONTENT",
+        [
+            {"category": "user_prompt", "location": "/messages/0/content/0",
+             "actionable_decision": "BLOCK", "matched_rule_ids": ["GITHUB_TOKEN"]},
+            {"category": "model_output_history", "location": "/messages/1/content/0", "actionable_decision": "ALLOW"},
+            {"category": "user_prompt", "location": "/messages/2/content/0", "actionable_decision": "ALLOW"},
+        ],
+        request_id="c-1",
+    )
+    assert "位置：历史消息" in claude_hist and "当前" not in claude_hist
+
+    tool_cont = format_deny_reason(
+        "SENSITIVE_OR_AMBIGUOUS_CONTENT",
+        [
+            {"category": "user_prompt", "location": "/input/0/content/0/text", "actionable_decision": "ALLOW"},
+            {"category": "tool_call_args", "location": "/input/1", "actionable_decision": "ALLOW"},
+            {"category": "tool_output", "location": "/input/2",
+             "actionable_decision": "BLOCK", "matched_rule_ids": ["GITHUB_TOKEN"]},
+        ],
+        request_id="c-2",
+    )
+    assert "位置：当前工具输出" in tool_cont
+
+    # Incremental delta treats items as current even when multiple entries are present.
+    delta = format_deny_reason(
+        "SENSITIVE_OR_AMBIGUOUS_CONTENT",
+        [
+            {"category": "user_prompt", "location": "/input/0/content/0/text",
+             "actionable_decision": "BLOCK", "matched_rule_ids": ["GITHUB_TOKEN"]},
+            {"category": "user_prompt", "location": "/input/1/content/0/text", "actionable_decision": "ALLOW"},
+        ],
+        request_id="c-3",
+        extra={"incremental": True},
+    )
+    assert "位置：当前消息" in delta and "历史" not in delta
+
+    # End-to-end cached multi-turn: Turn 1 secret cached, Turn 2 benign prompt still reports 历史消息 + rule ID.
+    engine = _shared_engine(tmp_path / "cached_hist")
+    turn1 = json.dumps({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"token={FAKE_KEY}"}]},
+        ],
+    })
+    dec1, _ = engine.evaluate(_request(turn1, 1))
+    assert dec1.decision == "deny" and dec1._display_reason
+    assert "位置：当前消息" in dec1._display_reason
+    assert "GITHUB_TOKEN" in dec1._display_reason
+
+    turn2 = json.dumps({
+        "model": "gpt-5.4",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"token={FAKE_KEY}"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Please summarize."}]},
+        ],
+    })
+    dec2, _ = engine.evaluate(_request(turn2, 2))
+    assert dec2.decision == "deny" and dec2._display_reason
+    assert "位置：历史消息" in dec2._display_reason
+    assert "当前" not in dec2._display_reason
+    assert "GITHUB_TOKEN" in dec2._display_reason
+    assert FAKE_KEY not in dec2._display_reason
 
 
 def _desktop_delta(*items):
@@ -595,6 +857,20 @@ def test_late_decision_is_recorded_as_the_pipe_will_enforce_it(tmp_path, monkeyp
     assert engine.collector.collect(_request(_body("http_turn1"), 2)).action == "BLOCK"
 
 
+@pytest.mark.parametrize("exception, expected", [(TimeoutError, "TIMEOUT"), (OSError, "REJECT")])
+def test_collection_error_preserves_transport_reason_and_reports_failed_check(
+        tmp_path, monkeypatch, exception, expected):
+    engine = _engine(tmp_path)
+
+    def fail(*args):
+        raise exception
+
+    monkeypatch.setattr(engine.collector, "_collect", fail)
+    decision, row = engine.evaluate(_request(_body("http_turn1")))
+    assert decision.reason == f"COLLECTION_FAILED_{exception.__name__}"
+    assert decision.decision == "deny" and row["actual_action"] == expected
+
+
 def test_expired_outer_budget_cannot_publish_a_tentative_allow_or_retry_denial(tmp_path, monkeypatch):
     engine = _engine(tmp_path)
     with monkeypatch.context() as expired:
@@ -603,6 +879,7 @@ def test_expired_outer_budget_cannot_publish_a_tentative_allow_or_retry_denial(t
     assert (decision.decision, decision.redacted_payload, row["action"], row["reason"]) == (
         "deny", None, "BLOCK", "DECISION_DEADLINE_EXCEEDED")
     assert row["released_by_route"] is False
+    assert row["actual_action"] == "TIMEOUT"
     # The collector now sees the outer deadline before checking the body.
     assert all(r["route_decision"] == "deny" for r in _rows(tmp_path))
     assert not engine.collector.cache._bodies and not engine.collector.cache._denials
@@ -635,4 +912,8 @@ def test_engine_satisfies_pipe_server_contract(tmp_path):
         "allow", "none", "REQUIRED_CHECKS_COMPLETE")
     assert decision.policy_version == engine.policy.version and len(decision.policy_version) <= 127
     assert row["decision"] == "allow" and row["category"] == "request_envelope"
+    assert row["actual_action"] == "ALLOW"
+    assert "actual_action" not in decision.model_dump()
+    _, duplicate = engine.evaluate(_request(_body("http_turn1"), 2))
+    assert duplicate["reason"] == "DUPLICATE_INVOCATION" and duplicate["actual_action"] is None
     json.dumps(row)

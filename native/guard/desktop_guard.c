@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include "upload_wait.h"
 #include "third_party/minhook/include/MinHook.h"
 #define JSMN_STRICT
 #include "third_party/jsmn/jsmn.h"
@@ -100,7 +101,7 @@
 #if TTRACE_GRACEFUL_LEASE && TTRACE_FAIL_STOP_DENY
 #error "A graceful lease cannot be combined with fail-stop denial"
 #endif
-#define LIMIT (16u * 1024u * 1024u)
+#define LIMIT (32u * 1024u * 1024u)
 #define DEADLINE_MS 2000
 #ifndef TTRACE_EXPECTED_HASH
 #define TTRACE_EXPECTED_HASH "d13914ced6c7af174d8d638db938284231227312104b06a25e9608c632a7daec"
@@ -124,8 +125,7 @@ static unsigned char *wss_target;
 static volatile LONG active_http_gates;
 static volatile LONG pending_http_sentinels;
 static volatile LONG active_mapper_gates;
-static const char DENY_SENTINEL[] =
-    "TTRACE_NATIVE_DENY_0167: Request blocked by Transpect local policy.";
+static const char DENY_SENTINEL[] = "TTRACE_NATIVE_DENY_0167:";
 #endif
 #if !TTRACE_FAIL_STOP_DENY
 static DropFn drop_headers;
@@ -168,12 +168,39 @@ static int readable(const void *pointer, size_t bytes) {
     return buffer_accessible(pointer, bytes, 0);
 }
 
+static size_t copy_utf8_clamped(char *dst, size_t cap, const char *src) {
+    if (!cap) return 0;
+    size_t max_len = cap - 1;
+    size_t len = src ? strlen(src) : 0;
+    if (len > max_len) {
+        len = max_len;
+        while (len > 0 && (((unsigned char)src[len] & 0xC0u) == 0x80u)) len--;
+    }
+    if (len) memcpy(dst, src, len);
+    dst[len] = 0;
+    return len;
+}
+
+static size_t format_deny_banner(char *out, size_t cap, const char *detail) {
+    static const char base[] = "Transpect: request denied by local policy";
+    static const char sep[] = " - ";
+    if (!cap) return 0;
+    size_t n = copy_utf8_clamped(out, cap, base);
+    if (!detail || !detail[0]) return n;
+    if (n + sizeof(sep) >= cap) return n;
+    memcpy(out + n, sep, sizeof(sep) - 1);
+    n += sizeof(sep) - 1;
+    n += copy_utf8_clamped(out + n, cap - n, detail);
+    return n;
+}
+
 #if TTRACE_NONRETRY_DENY_LAB
 /* In the exact 0.167 binary, TransportError::Build is flattened as
  * ApiError tag 10. Its owned String occupies words at +8/+16/+24. The
  * pinned denial variant has the same String layout (tag 25 on 0.167).
- * The string itself identifies this local denial; no shared request flag
- * is needed. */
+ * The string prefix identifies this local denial; the prefix is stripped
+ * in-place so the user sees the clean denial banner without changing the
+ * HeapAlloc base pointer or capacity owned by Rust's String. */
 static void *api_error_map_gate(void *result, void *error) {
     InterlockedIncrement(&active_mapper_gates);
     unsigned char *value = error;
@@ -185,9 +212,14 @@ static void *api_error_map_gate(void *result, void *error) {
             memcpy(&capacity, value + 8, 8);
             memcpy(&pointer, value + 16, 8);
             memcpy(&length, value + 24, 8);
-            if (length == sizeof(DENY_SENTINEL) - 1 && capacity >= length &&
-                readable((void *)pointer, length) &&
-                !memcmp((void *)pointer, DENY_SENTINEL, length)) {
+            size_t prefix_len = sizeof(DENY_SENTINEL) - 1;
+            if (length >= prefix_len && capacity >= length &&
+                buffer_accessible((void *)pointer, length, 1) &&
+                !memcmp((void *)pointer, DENY_SENTINEL, prefix_len)) {
+                size_t user_len = length - prefix_len;
+                if (user_len) memmove((void *)pointer, (const unsigned char *)pointer + prefix_len, user_len);
+                if (capacity > user_len) ((unsigned char *)pointer)[user_len] = 0;
+                memcpy(value + 24, &user_len, 8);
                 tag = (uintptr_t)(API_ERROR_DENIED_TAG);
                 memcpy(value, &tag, 8);
                 converted = 1;
@@ -303,6 +335,17 @@ static int decision_shape(const char *json, size_t bytes, const jsmntok_t *t, in
     return p==bytes;
 }
 
+static size_t quoted_length(const unsigned char *data, size_t bytes) {
+    size_t n = 2;
+    for (size_t i = 0; i < bytes; i++) {
+        unsigned char c = data[i];
+        if (c == '"' || c == '\\') n += 2;
+        else if (c < 32) n += 6;
+        else n += 1;
+    }
+    return n;
+}
+
 static size_t quote(char *out, const unsigned char *data, size_t bytes) {
     static const char hex[] = "0123456789abcdef";
     size_t n = 0; out[n++] = '"';
@@ -319,17 +362,33 @@ static size_t quote(char *out, const unsigned char *data, size_t bytes) {
 
 /* Returns 0 allow, 1 block_request, 2 block_session, 3 terminate_process.
  * Transport/protocol failures always return block_request, never terminate. */
-static int policy(const char *kind, const char *protocol, const void *data, size_t bytes) {
+static int policy_ex(const char *kind, const char *protocol, const void *data, size_t bytes,
+                     char *deny_detail, size_t deny_detail_cap) {
+    if (deny_detail && deny_detail_cap) deny_detail[0] = 0;
     DWORD id = (DWORD)InterlockedIncrement(&sequence);
     char request_id[64]; snprintf(request_id, sizeof(request_id), "%lu-%lu", GetCurrentProcessId(), id);
     if(!strcmp(kind,"model.request")) {
         strcpy(last_request_id,request_id);outcome_parent[0]=0;outcome_action=NULL;
         LARGE_INTEGER observed;QueryPerformanceCounter(&observed);last_request_qpc=observed.QuadPart;
     }
-    if (!strcmp(protocol,"control") ? 0 : InterlockedCompareExchange(&session_blocked, 0, 0)) return 2;
-    if (bytes > LIMIT || (bytes && !readable(data, bytes))) return 1;
-    char *request = HeapAlloc(GetProcessHeap(), 0, bytes * 6 + 1024);
-    if (!request) return 1;
+    if (!strcmp(protocol,"control") ? 0 : InterlockedCompareExchange(&session_blocked, 0, 0)) {
+        copy_utf8_clamped(deny_detail, deny_detail_cap, "当前会话已被本地策略阻断(SESSION_BLOCKED)");
+        return 2;
+    }
+    if (bytes > LIMIT) {
+        copy_utf8_clamped(deny_detail, deny_detail_cap, "请求体超过32MiB本地检测上限(BODY_TOO_LARGE)");
+        return 1;
+    }
+    if (bytes && !readable(data, bytes)) {
+        copy_utf8_clamped(deny_detail, deny_detail_cap, "请求内存不可读(BODY_UNREADABLE)");
+        return 1;
+    }
+    size_t qlen = data ? quoted_length((const unsigned char *)data, bytes) : 2;
+    char *request = HeapAlloc(GetProcessHeap(), 0, qlen + 1024);
+    if (!request) {
+        copy_utf8_clamped(deny_detail, deny_detail_cap, "本地检测内存分配失败(OUT_OF_MEMORY)");
+        return 1;
+    }
     LARGE_INTEGER tick,frequency;QueryPerformanceCounter(&tick);QueryPerformanceFrequency(&frequency);
     int n = snprintf(request, 1024,
         "{\"schema\":\"transpect.guard.request/1.0\",\"request_id\":\"%s\","
@@ -340,7 +399,12 @@ static int policy(const char *kind, const char *protocol, const void *data, size
         !strcmp(kind,"model.request")?last_request_qpc:tick.QuadPart,
         frequency.QuadPart,outcome_parent,outcome_action?outcome_action:"none",outcome_qpc);
     n += (int)quote(request + n, data ? data : "", bytes); request[n++] = '}'; request[n] = 0;
-    ULONGLONG deadline = GetTickCount64() + DEADLINE_MS;
+    DWORD wait_ms = !strcmp(kind, "tool.exec")
+        ? upload_reply_wait_ms(data, bytes, DEADLINE_MS)
+        : (!strcmp(kind, "model.request")
+           ? model_reply_wait_ms(data, bytes, DEADLINE_MS)
+           : DEADLINE_MS);
+    ULONGLONG deadline = GetTickCount64() + wait_ms;
     HANDLE pipe = INVALID_HANDLE_VALUE;
     do {
         pipe = CreateFileW(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
@@ -349,6 +413,7 @@ static int policy(const char *kind, const char *protocol, const void *data, size
         if (now >= deadline || !WaitNamedPipeW(pipe_name, (DWORD)(deadline - now))) break;
     } while (GetTickCount64() < deadline);
     int action = 1;
+    int got_reason = 0;
     if (pipe != INVALID_HANDLE_VALUE) {
         uint32_t length = (uint32_t)n, reply_length = 0; char reply[8193];
         if (io(pipe, &length, 4, 1, deadline) && io(pipe, request, length, 1, deadline) &&
@@ -392,18 +457,40 @@ static int policy(const char *kind, const char *protocol, const void *data, size
                             }
                         }
                     }
-                } else if (count == 13 && !strcmp(decision, "deny")) {
-                    if (!strcmp(requested_action, "block_request")) action = 1;
-                    else if (!strcmp(requested_action, "block_session")) action = 2;
-                    else if (!strcmp(requested_action, "terminate_process")) action = 3;
+                } else if (!strcmp(decision, "deny") || !strcmp(decision, "unknown")) {
+                    char display_reason[512];
+                    int valid_deny = (count == 13);
+                    if (count == 15 &&
+                        json_field(reply, tokens, count, "display_reason",
+                                   display_reason, sizeof(display_reason))) {
+                        valid_deny = 1;
+                        copy_utf8_clamped(deny_detail, deny_detail_cap, display_reason);
+                        got_reason = 1;
+                    } else if (valid_deny) {
+                        copy_utf8_clamped(deny_detail, deny_detail_cap, reason);
+                        got_reason = 1;
+                    }
+                    if (valid_deny) {
+                        if (!strcmp(requested_action, "block_request")) action = 1;
+                        else if (!strcmp(requested_action, "block_session")) action = 2;
+                        else if (!strcmp(requested_action, "terminate_process")) action = 3;
+                    }
                 }
             }
         }
         CloseHandle(pipe);
     }
     HeapFree(GetProcessHeap(), 0, request);
+    if (action && !got_reason) {
+        copy_utf8_clamped(deny_detail, deny_detail_cap,
+                          "本地防护服务响应超时或通道异常(GUARD_PIPE_TIMEOUT)");
+    }
     if (action == 2) InterlockedExchange(&session_blocked, 1);
     return action;
+}
+
+static int policy(const char *kind, const char *protocol, const void *data, size_t bytes) {
+    return policy_ex(kind, protocol, data, bytes, NULL, 0);
 }
 
 typedef struct { char parent[64]; int action; long long qpc; } Outcome;
@@ -452,22 +539,32 @@ static void *http_gate_inner(void *result, void *request, void *headers, void *b
     if (lease == LEASE_STOPPED) return original_http(result, request, headers, body);
     uintptr_t *b = body;
     int action = 1; /* LEASE_LOST: no controller to ask, deny. */
+    char deny_detail[512];
+    copy_utf8_clamped(deny_detail, sizeof(deny_detail),
+                      "本地防护服务未连接(GUARD_DISCONNECTED)");
     size_t body_extent = HTTP_BODY_LEN_OFFSET + sizeof(uintptr_t);
     if (body_extent < 65) body_extent = 65;
     if (lease == LEASE_ACTIVE && readable(body, body_extent))
-        action = policy("model.request", "http",
-                        (void *)b[HTTP_BODY_PTR_OFFSET / sizeof(uintptr_t)],
-                        b[HTTP_BODY_LEN_OFFSET / sizeof(uintptr_t)]);
+        action = policy_ex("model.request", "http",
+                           (void *)b[HTTP_BODY_PTR_OFFSET / sizeof(uintptr_t)],
+                           b[HTTP_BODY_LEN_OFFSET / sizeof(uintptr_t)],
+                           deny_detail, sizeof(deny_detail));
     if (!action) return original_http(result, request, headers, body);
 #if TTRACE_FAIL_STOP_DENY
     fail_stop_deny();
 #else
     if(action==3){TerminateProcess(GetCurrentProcess(),76);return result;}
 #if TTRACE_NONRETRY_DENY_LAB
-    size_t length = sizeof(DENY_SENTINEL) - 1;
+    char banner[576];
+    size_t banner_len = format_deny_banner(banner, sizeof(banner), deny_detail);
+    size_t prefix_len = sizeof(DENY_SENTINEL) - 1;
+    size_t length = prefix_len + banner_len;
     char *error = HeapAlloc(GetProcessHeap(), 0, length + 1);
     if (!error) { length = 0; error = (char *)1; }
-    else memcpy(error, DENY_SENTINEL, length + 1);
+    else {
+        memcpy(error, DENY_SENTINEL, prefix_len);
+        memcpy(error + prefix_len, banner, banner_len + 1);
+    }
     drop_headers(headers);
     uintptr_t *out = result;
     out[0] = HTTP_DENIED_TAG;
@@ -482,12 +579,12 @@ static void *http_gate_inner(void *result, void *request, void *headers, void *b
     uintptr_t *out = result;
     out[0] = HTTP_DENIED_TAG; out[1] = 0; out[2] = 1; out[3] = 0;
 #else
-    const char *reason = "Transpect: request denied by local policy";
-    size_t length = strlen(reason);
+    char banner[576];
+    size_t length = format_deny_banner(banner, sizeof(banner), deny_detail);
     char *error = HeapAlloc(GetProcessHeap(), 0, length + 1);
     if (!error) { /* Valid empty String, avoiding an unverified allocation failure return. */
         length = 0; error = (char *)1;
-    } else memcpy(error, reason, length + 1);
+    } else memcpy(error, banner, length + 1);
     drop_headers(headers);
     uintptr_t *out = result;
     out[0] = HTTP_DENIED_TAG; out[1] = length ? length + 1 : 0; out[2] = (uintptr_t)error; out[3] = length;
@@ -524,20 +621,32 @@ static void *wss_gate(void *result, void *request) {
         return returned;
 #endif
     }
+    char deny_detail[512];
+    copy_utf8_clamped(deny_detail, sizeof(deny_detail),
+                      "本地防护服务未连接(GUARD_DISCONNECTED)");
     int action = lease == LEASE_ACTIVE
-        ? policy("model.request", "wss", (void *)out[2], out[3]) : 1;
+        ? policy_ex("model.request", "wss", (void *)out[2], out[3],
+                    deny_detail, sizeof(deny_detail)) : 1;
     if (!action) return returned;
 #if TTRACE_FAIL_STOP_DENY
     fail_stop_deny();
 #else
     if(action==3){TerminateProcess(GetCurrentProcess(),76);return returned;}
-    const char *reason = "Transpect: request denied by local policy";
-    size_t length = strlen(reason);
-    if (out[1] <= length || !readable((void *)out[2], length + 1)) {
-        /* Keep the owned buffer/capacity, represent a valid empty String. */
-        out[3] = 0;
+    char banner[576];
+    size_t length = format_deny_banner(banner, sizeof(banner), deny_detail);
+    if (out[1] > length && buffer_accessible((void *)out[2], length + 1, 1)) {
+        memcpy((void *)out[2], banner, length + 1);
+        out[3] = length;
     } else {
-        memcpy((void *)out[2], reason, length + 1); out[3] = length;
+        const char *fallback = "Transpect: request denied by local policy";
+        size_t flen = strlen(fallback);
+        if (out[1] <= flen || !buffer_accessible((void *)out[2], flen + 1, 1)) {
+            /* Keep the owned buffer/capacity, represent a valid empty String. */
+            out[3] = 0;
+        } else {
+            memcpy((void *)out[2], fallback, flen + 1);
+            out[3] = flen;
+        }
     }
     out[0] = WSS_DENIED_TAG; /* ApiError::Stream(String), fixed-build layout. */
     report_outcome(action);

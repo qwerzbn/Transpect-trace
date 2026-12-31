@@ -20,6 +20,7 @@ class ProtectionEngine:
 
     def evaluate(self,event):
         findings=[];decision='UNKNOWN';reason='UNINSPECTABLE_CONTENT';status='incomplete'
+        deny_action=self.policy.deny_action
         raw=event.body
         if event.run_id in self.blocked_runs:
             decision,reason='BLOCK','SESSION_BLOCKED'
@@ -32,7 +33,10 @@ class ProtectionEngine:
                     status='matched' if findings else 'no_match'
                     if any(f.sensitivity in {'SECRET','CONFIDENTIAL'} and f.strength in {'exact','contextual'} for f in findings):
                         decision,reason='BLOCK','SENSITIVE_CONTENT'
-                    elif any(f.rule_id in self.policy.review_rules for f in findings):decision,reason='REVIEW','POLICY_REVIEW_DENIED'
+                    elif any(f.rule_id in self.policy.review_rules for f in findings):
+                        # Legacy configured matches have always denied just this request.
+                        decision,reason='BLOCK','POLICY_RULE_DENIED'
+                        deny_action='block_request'
                     elif any(not f.inspected and f.kind not in {'attachment_inline','attachment_reference'} for f in fields) or not any(f.inspected and f.kind!='tool_definition' for f in fields):
                         reason='SEMANTICS_UNKNOWN'
                     elif self.policy.allowed_hosts and event.destination_host not in self.policy.allowed_hosts:
@@ -41,7 +45,7 @@ class ProtectionEngine:
                 elif category.category=='NON_LLM':decision,reason,status='ALLOW','EXPLICIT_NON_LLM','no_match'
                 else:reason='LLM_TARGET_UNKNOWN'
             except (ValueError,TypeError,RecursionError):reason='REQUIRED_CHECK_FAILED'
-        action='none' if decision=='ALLOW' else self.policy.deny_action if decision=='BLOCK' else 'block_request'
+        action='none' if decision=='ALLOW' else deny_action if decision=='BLOCK' else 'block_request'
         if action=='block_session':
             with self.lock:self.blocked_runs.add(event.run_id)
         return PolicyVerdict(attempt_id=event.attempt_id,decision=decision,reason=reason,

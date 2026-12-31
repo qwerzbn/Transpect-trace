@@ -86,4 +86,6 @@ def load_desktop_registration(directory: Path, archive: EncryptedRequestArchive
     fingerprint = FingerprintIndex.from_documents(registered)
     version_digest = hashlib.sha256(json.dumps(source_hashes, sort_keys=True,
                                                separators=(",", ":")).encode("utf-8")).hexdigest()
-    return ContentDLPEngine(fingerprint, edm), f"desktop-dlp/1:{version_digest[:24]}", source_hashes
+    from .local_ocr import resolve_ocr_mode
+    return (ContentDLPEngine(fingerprint, edm, ocr_mode=resolve_ocr_mode()),
+            f"desktop-dlp/1:{version_digest[:24]}", source_hashes)

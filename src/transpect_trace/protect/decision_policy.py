@@ -1,12 +1,16 @@
-"""Pure content policy shared by hook, proxy and resident request routes."""
+"""Pure content policy shared by local Hooks and resident request handlers."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
-from .content_dlp import DLPVerdict, decide
+from .content_dlp import DLPVerdict, HIGH_CONFIDENCE_THRESHOLD, decide
 
 
-POLICY_VERSION = "content-policy/3"
+POLICY_VERSION = "content-policy/5"
+CONTEXT_RULES = {
+    "CONFIDENTIALITY": "CONFIDENTIAL_DECLARATION",
+    "PROMPT_INJECTION": "PROMPT_INJECTION",
+}
 _FINDING = tuple[str, str, float]
 _FAILURE = "INSPECTION_FAILED"
 _DEADLINE = "DECISION_DEADLINE_EXCEEDED"
@@ -18,7 +22,7 @@ def route_decision(action: str, *, mode: str, capture_only: bool = False,
     """Decide whether this route can release an inspected item."""
     if capture_only:
         return "not_enforceable", None
-    if failed or action not in ("ALLOW", "REVIEW", "BLOCK") or mode not in ("observe", "enforce"):
+    if failed or action not in ("ALLOW", "BLOCK") or mode not in ("observe", "enforce"):
         return "deny", False
     if mode == "observe":
         return "observe_allow", True
@@ -27,7 +31,7 @@ def route_decision(action: str, *, mode: str, capture_only: bool = False,
 
 @dataclass(frozen=True, slots=True)
 class PolicyDecision:
-    """A REVIEW denies an enforced send unless a supported hook verifies an approval.
+    """Only a completed ALLOW can authorize an enforced send.
 
     History eligibility is a necessary condition only. The session layer must
     additionally prove the original denial, identity, turn and item boundary.
@@ -40,6 +44,7 @@ class PolicyDecision:
     history_eligible: bool = False
     acted_rule_ids: tuple[str, ...] = ()
     coverage_gaps: tuple[str, ...] = ()
+    high_confidence: bool = False
 
     @property
     def inspection_failure(self) -> str | None:
@@ -52,15 +57,23 @@ class PolicyDecision:
     @property
     def authorized(self) -> bool:
         """A completed match can be observed without being approved by policy."""
-        return self.released and (self.action == "ALLOW" or self.reason == "REVIEW_APPROVED_BY_USER")
+        return self.released and self.action == "ALLOW"
 
-    def approved_review(self) -> PolicyDecision:
-        if self.action != "REVIEW" or self.inspection_failure or self.route_decision != "deny":
-            return self
-        return replace(self, route_decision="allow", reason="REVIEW_APPROVED_BY_USER")
+    @property
+    def actual_action(self) -> str | None:
+        """File acceptance action. Observation and partial coverage cannot certify a scan."""
+        if self.route_decision == "deny" and self.action == "BLOCK":
+            if self.inspection_status == "failed":
+                return "TIMEOUT" if self.reason == _DEADLINE else "REJECT"
+            if self.inspection_status == "complete":
+                return "BLOCK"
+        if self.inspection_status == "complete" and self.route_decision == "allow" and self.action == "ALLOW":
+            return "ALLOW"
+        return None
 
     def audit(self) -> dict:
         return {"decision_policy": POLICY_VERSION, "inspection_status": self.inspection_status,
+                "actual_action": self.actual_action,
                 "content_conclusion": "UNKNOWN" if self.inspection_failure else self.action,
                 "route_decision": self.route_decision, "retryable": self.retryable,
                 "history_eligible": self.history_eligible,
@@ -76,13 +89,14 @@ class PolicyDecision:
 
 def evaluate_policy(verdict: DLPVerdict, extra: tuple[_FINDING, ...], *,
                     mode: str, enforced_categories: frozenset[str],
-                    advisory_rule_ids: frozenset[str]) -> PolicyDecision:
+                    advisory_rule_ids: frozenset[str],
+                    allow_context_history: bool = False) -> PolicyDecision:
     """Apply deployment filters once and retain the detector's record boundaries."""
     if not isinstance(verdict, DLPVerdict) or mode not in ("observe", "enforce"):
         return PolicyDecision.failed()
     if verdict.inspection_failure:
         return PolicyDecision.failed(verdict.inspection_failure)
-    if (verdict.decision not in ("ALLOW", "REVIEW", "BLOCK")
+    if (verdict.decision not in ("ALLOW", "BLOCK")
             or (verdict.decision != "ALLOW" and not verdict.evidence)):
         return PolicyDecision.failed()
     acted = []
@@ -97,7 +111,7 @@ def evaluate_policy(verdict: DLPVerdict, extra: tuple[_FINDING, ...], *,
         if category == "INSPECTION_ERROR":
             return PolicyDecision.failed(rule if rule in (
                 _DEADLINE, "WIRE_PARSE_FAILED", "ATTACHMENT_UNDECODABLE",
-                "CLAUDE_ATTACHMENT_UNINSPECTABLE") else _FAILURE)
+                "ATTACHMENT_UNINSPECTABLE", "CLAUDE_ATTACHMENT_UNINSPECTABLE") else _FAILURE)
         enforced = category in enforced_categories and rule not in advisory_rule_ids
         if category == "INSPECTION_GAP":
             if enforced:
@@ -106,14 +120,23 @@ def evaluate_policy(verdict: DLPVerdict, extra: tuple[_FINDING, ...], *,
         elif enforced:
             acted.append((category, rule, score))
     scores = verdict.scores_for(tuple(acted))
-    action = decide(max(scores.values(), default=0.0))
+    highest = max(scores.values(), default=0.0)
+    action = decide(highest)
+    high_confidence = highest >= HIGH_CONFIDENCE_THRESHOLD
     route, _ = route_decision(action, mode=mode)
+    # A native history collector can prove an exact prior denial of these
+    # specific rules. Never promote their confidence or grant this exception
+    # to a mixed denial, a route finding, or a partial inspection.
+    context_only = (allow_context_history and not extra and bool(acted)
+                    and all(CONTEXT_RULES.get(category) == rule.removesuffix("_DECODED")
+                            for category, rule, _ in acted))
     contributing = {category for category, score in scores.items()
-                    if action != "ALLOW" and decide(score) == action}
+                    if decide(score) == "BLOCK" and (not high_confidence or score >= HIGH_CONFIDENCE_THRESHOLD)}
     return PolicyDecision(
         "limited" if gaps else "complete", action, route,
         "REQUIRED_CHECKS_COMPLETE" if action == "ALLOW" else _MATCH,
-        history_eligible=action == "BLOCK" and route == "deny" and not gaps,
+        history_eligible=(high_confidence or context_only) and route == "deny" and not gaps,
+        high_confidence=high_confidence,
         acted_rule_ids=tuple(sorted({rule for category, rule, _ in acted if category in contributing})),
         coverage_gaps=tuple(sorted(gaps)),
     )

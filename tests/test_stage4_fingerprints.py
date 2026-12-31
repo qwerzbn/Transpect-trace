@@ -102,11 +102,92 @@ def test_dense_overlapping_hits_emit_each_registration_once_in_declared_order():
     assert [row.registration_id for row in index.matches(phrase * 64)] == labels
 
 
+def test_changed_tail_does_not_rescan_the_whole_prefix(monkeypatch):
+    phrase = "每月项目记录📋" * 8
+    index = _index(_row("memo", phrase))
+    prefix = "".join(f"第{i:05d}次例会\n" for i in range(8000))
+    snapshot = index.model_dump_json()
+    assert not list(index.matches(prefix + "初稿"))
+
+    # Count character work, independent of CPU speed or CI machine load.
+    scanned = 0
+
+    def counted_ord(char):
+        nonlocal scanned
+        scanned += 1
+        return ord(char)
+
+    monkeypatch.setattr(detection, "ord", counted_ord, raising=False)
+    assert [row.registration_id for row in index.matches(prefix + phrase)] == ["memo"]
+    assert scanned < len(prefix) // 2
+    assert index.model_dump_json() == snapshot
+    assert index == ContentIndex.model_validate_json(snapshot)
+
+
+def test_change_in_last_character_of_overlapping_window_is_detected():
+    phrase = "会" * 31 + "📄"
+    index = _index(_row("memo", phrase))
+    prefix = "甲" * 8191
+    suffix = "乙" * 16384
+    _compare(index, prefix + phrase[:-1] + "错" + suffix, [])
+    _compare(index, prefix + phrase + suffix, [("memo", "exact")])
+    _compare(index, prefix + phrase[:-1] + "错" + suffix, [])
+
+
+def test_later_duplicate_still_matches_when_first_copy_is_removed():
+    phrase = "A" * 32
+    index = _index(_row("memo", phrase), _row("absent", "B" * 32))
+    suffix = "x" * 16384 + phrase + "y" * 16384
+    _compare(index, phrase + suffix, [("memo", "exact")])
+    _compare(index, "x" * len(phrase) + suffix, [("memo", "exact")])
+
+
+def test_repeated_edits_preserve_normalized_and_legacy_matches():
+    phrase = "甲" * 16 + "\r\n" + "乙" * 16
+    normalized = normalize_registered_text(phrase)
+    legacy = "旧" * 32
+    index = _index(_row("win", phrase), _row("unix", normalized), _row("old", legacy, legacy=True))
+    prefix = "\ufeff" + "会务记录\r\n" * 2000
+    for tail in ("", legacy, "", legacy):
+        _compare(index, prefix + normalized + tail,
+                 [("win", "normalized_bom_crlf"), ("unix", "exact")] + ([("old", "exact")] if tail else []))
+        _compare(index, prefix + phrase, [("win", "exact"), ("unix", "normalized_bom_crlf")])
+
+
 @pytest.mark.parametrize("tail", [0, 1, 31, 32, 33, 63])
 def test_short_tail_cutoff_is_preserved(tail):
     index = _index(_row("memo", "A" * 64 + "B" * tail, size=64))
     _compare(index, "B" * tail, [("memo", "exact")] if tail >= 32 else [])
     _compare(index, "A" * 64, [("memo", "exact")])
+
+
+def test_registration_fingerprints_an_unchanged_normalized_view_once(monkeypatch):
+    phrase = "甲" * 64 + "乙" * 32 + "丙" * 2
+    tagged = []
+    rolling = detection._rolling
+
+    def record_chunk(chunk):
+        tagged.append(chunk)
+        return rolling(chunk)
+
+    monkeypatch.setattr(detection, "_rolling", record_chunk)
+    row = _row("memo", phrase, size=64)
+    assert tagged == [phrase[:64], phrase[64:]]
+    assert row["chunks"] == row["normalized_chunks"]
+    assert row["rolling"] == row["normalized_rolling"]
+    _compare(_index(row), phrase[64:], [("memo", "exact")])
+
+
+@pytest.mark.parametrize("prefix", ["", "normalized_"])
+def test_invalid_fingerprints_keep_their_validation_errors(prefix):
+    row = _row("memo", "A" * 32)
+    row[prefix + "chunks"]["32"] = ["bad"]
+    with pytest.raises(ValueError, match="invalid " + prefix.replace("_", " ") + "fingerprint"):
+        _index(row)
+    row = _row("memo", "A" * 32)
+    row[prefix + "rolling"]["32"].append("0" * 16)
+    with pytest.raises(ValueError, match="invalid rolling fingerprint prefilter"):
+        _index(row)
 
 
 def test_mixed_legacy_and_modern_rows_sharing_a_length_return_all_ids():

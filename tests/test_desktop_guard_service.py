@@ -47,6 +47,16 @@ def test_repository_pin_is_valid_and_keyed_by_backend_hash():
     pin = pins["40ecc3d8b6899afd8f935a8cccb7d53ba41ffd7c199f679e186d30ddd0d0bf39"]
     assert pin["codex_desktop_version"] == "26.1103.3517.0"
     assert set(pin["hooks"]) == set(svc.HOOK_NAMES)
+    pin_1215 = pins["eec68e349be489dae916a63c8d63ded1e5ed4467d8938672f48fd8fcd3f47e57"]
+    assert pin_1215["codex_desktop_version"] == "26.1215.5372.0"
+    assert pin_1215["abi"]["http_body_ptr_offset"] == 40
+    assert pin_1215["abi"]["http_body_len_offset"] == 48
+    assert pin_1215["abi"]["api_error_denied_tag"] == 29
+    assert pin_1215["abi"]["api_error_build_tag"] == 9
+    defines_1215 = " ".join(svc.compile_defines(pin_1215))
+    assert "-DHTTP_BODY_PTR_OFFSET=40" in defines_1215
+    assert "-DHTTP_BODY_LEN_OFFSET=48" in defines_1215
+    assert "-DAPI_ERROR_BUILD_TAG=9" in defines_1215
 
 
 @pytest.mark.parametrize("changes", [
@@ -133,6 +143,7 @@ def test_source_digest_ignores_line_endings(tmp_path):
 def _source_tree(root: Path) -> None:
     (root / svc.THIRD_PARTY / "minhook/src/hde").mkdir(parents=True)
     (root / svc.GUARD_SOURCE).write_text("int guard;\n")
+    (root / "native/guard/upload_wait.h").write_text("#define WAIT_MS 1000\n")
     (root / svc.THIRD_PARTY / "minhook/src/hook.c").write_text("int hook;\n")
     (root / svc.THIRD_PARTY / "minhook/src/hde/hde64.h").write_text("#define X 1\n")
     (root / svc.THIRD_PARTY / "README.md").write_text("not compiled\n")
@@ -153,6 +164,7 @@ def test_ensure_dll_builds_once_and_never_overwrites_a_loaded_dll(tmp_path):
     assert len(calls) == 1  # cached
     manifest = json.loads(first.with_suffix(".json").read_text())
     assert set(manifest["sources"]) == {svc.GUARD_SOURCE,
+                                        "native/guard/upload_wait.h",
                                         f"{svc.THIRD_PARTY}/minhook/src/hook.c",
                                         f"{svc.THIRD_PARTY}/minhook/src/hde/hde64.h"}
     assert not any("\\" in name or ":" in name for name in manifest["sources"])
@@ -160,6 +172,9 @@ def test_ensure_dll_builds_once_and_never_overwrites_a_loaded_dll(tmp_path):
     (tmp_path / svc.GUARD_SOURCE).write_text("int guard_changed;\n")
     second = svc.ensure_dll(pin, root=tmp_path, compiler=compiler)
     assert second != first and first.exists() and len(calls) == 2
+    (tmp_path / "native/guard/upload_wait.h").write_text("#define WAIT_MS 2000\n")
+    third = svc.ensure_dll(pin, root=tmp_path, compiler=compiler)
+    assert third not in (first, second) and second.exists() and len(calls) == 3
     assert list(second.parent.glob("build-*")) == []
 
 
@@ -203,6 +218,22 @@ def test_decision_log_reports_rules_of_denied_items():
     assert log.evaluate(request) == (decision, {"row": 1})
     assert log.concurrent_safe is True and log.policy.version == "v"
     assert seen[0][2] == ["GITHUB_TOKEN"] and "1-3" not in results
+
+
+@pytest.mark.parametrize("kind", ["model.request", "network.egress"])
+@pytest.mark.parametrize("action,reason", [
+    ("TIMEOUT", "DECISION_DEADLINE_EXCEEDED"), ("REJECT", "FILE_UNINSPECTABLE"),
+])
+def test_failed_inspection_log_keeps_final_reason_over_partial_matches(kind, action, reason):
+    request = SimpleNamespace(kind=kind, request_id="r")
+    decision = SimpleNamespace(decision="deny", reason=reason)
+    row = {"actual_action": action, "matched_rule_ids": ["EMAIL"], "actionable_decision": "BLOCK"}
+    engine = SimpleNamespace(policy=SimpleNamespace(version="v"), evaluate=lambda _: (decision, row))
+    seen = []
+    log = svc._DecisionLog(engine, {"r": SimpleNamespace(records=[row])}, lambda *args: seen.append(args))
+    log.evaluate(request)
+    assert seen[0][1].reason == reason and seen[0][2] == []
+    assert row["matched_rule_ids"] == ["EMAIL"]
 
 
 def test_controller_log_line_is_concise():
@@ -363,7 +394,9 @@ def test_codex_controller_ready_means_only_model_path_is_verified(desktop_snapsh
     supervisor, row = desktop_snapshot
     state = supervisor.state()
     assert state["coverage"]["ready"] and not state["egress"]["ready"]
+    assert not state["chat_upload"]["ready"]
     backend = state["backends"][0]
+    assert not backend["chat_upload_verified"]
     assert backend["state"] == "HOOK_READY_LIMITED"
     assert backend["model_verified"] and backend["binary_sha256"] == row.binary_sha256
     snapshot = hub.service_snapshot("codex", state, running=True)
@@ -425,6 +458,16 @@ def test_single_client_entry_points_cannot_reactivate_disabled_codex(desktop_lau
     assert desktop_launcher.install() == 2
     assert desktop_launcher.status() == 1
     assert "DISABLED" in capsys.readouterr().out and not hub.service_enabled("codex")
+
+
+def test_duplicate_start_and_blocked_recovery_never_construct_controller(desktop_launcher, monkeypatch, capsys):
+    monkeypatch.setattr(hub, "mutex_running", lambda name, **kwargs: True)
+    assert desktop_launcher.start(background=False) == 2
+    assert "跳过重复启动" in capsys.readouterr().out
+    monkeypatch.setattr(hub, "mutex_running", lambda name, **kwargs: False)
+    monkeypatch.setattr(hub, "desktop_update_blocker", lambda: "DLL conflict")
+    assert desktop_launcher.start(background=False) == 2
+    assert "DLL conflict" in capsys.readouterr().out
 
 
 def test_codex_single_client_cli_and_login_respect_limited_and_stale_state(desktop_launcher, capsys):

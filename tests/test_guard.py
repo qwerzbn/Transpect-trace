@@ -5,7 +5,6 @@ import pytest
 
 from transpect_trace.guard.baseline import inspect_binary
 from transpect_trace.guard.evidence import grade_source
-from transpect_trace.guard.etw import EtwIndex,PROCESS,FILE
 from transpect_trace.guard.policy import GuardPolicy,GuardRequest,Marker,PolicyEngine
 from transpect_trace.guard.wire import decode_frame,encode_frame
 from transpect_trace.guard.native import cli_mode
@@ -116,39 +115,6 @@ def test_unsupported_binary_is_not_executed(tmp_path,monkeypatch):
     assert inspect_binary(file)["supported"] is False
 
 
-def test_etw_filters_other_process_and_marks_access_not_contents():
-    index=EtwIndex(12,100)
-    other={"kind":"etw.event","provider":FILE,"task":"Read","sequence":1,"timestamp_qpc":5,
-           "header_pid":99,"header_tid":2,"opcode":67,"properties":{"FileName":"other.txt"}}
-    assert index.consume(other) is None
-    own={**other,"header_pid":12,"properties":{"FileName":"registered.txt"}}
-    row=index.consume(own)
-    assert row["normalized_kind"]=="system.file.read"
-    assert row["read_success"]=="not_inferred_from_access_event"
-
-
-def test_child_read_can_support_source_and_later_reads_cannot():
-    index=EtwIndex(12,100)
-    def event(provider,task,seq,tick,pid,props,opcode=1):
-        return {"kind":"etw.event","provider":provider,"task":task,"sequence":seq,
-                "timestamp_qpc":tick,"header_pid":pid,"header_tid":2,"opcode":opcode,"properties":props}
-    index.consume(event(PROCESS,"ProcessStart",1,10,20,{"ProcessID":"20","ParentProcessID":"12","CreateTime":"123"}))
-    index.consume(event(FILE,"Read",2,20,20,{"FileName":"C:\\fixture\\secret.txt"},67))
-    decision={"pid":12,"request_id":"r","candidate_source_paths":["c:/fixture/secret.txt"],
-              "captured_qpc":30,"qpc_frequency":10_000_000}
-    assert index.correlate(decision)["source_relation"]["confidence"]=="High"
-    decision["captured_qpc"]=15
-    assert index.correlate(decision)["source_relation"]["confidence"]=="Unknown"
-
-
-def test_reused_root_pid_does_not_join_old_run():
-    index=EtwIndex(12,100)
-    row={"kind":"etw.event","provider":PROCESS,"task":"ProcessStop","sequence":1,
-         "timestamp_qpc":20,"header_pid":12,"header_tid":2,"opcode":2,"properties":{"ProcessID":"12"}}
-    index.consume(row)
-    assert index.consume({**row,"task":"ProcessStart","sequence":2,"timestamp_qpc":40,"opcode":1}) is None
-
-
 def test_binary_attachment_is_unknown_not_a_false_allow():
     body=json.dumps({"model":"fixture","input":[{"type":"input_file","file_id":"external-upload"}]})
     decision,_=PolicyEngine(GuardPolicy()).evaluate(request(payload_utf8=body))
@@ -174,25 +140,6 @@ def test_tui_scope_accepts_known_flag_values_but_rejects_initial_prompt_and_app_
     assert cli_mode(['codex.exe','--no-daemon','--','--initial-literal-prompt'])=='unsupported'
 
 
-def test_external_engine_audit_drops_raw_payload_and_unknown_records():
-    from transpect_trace.guard.external import audit_metadata
-    assert audit_metadata({"kind":"policy.decision","request_id":"r","payload_utf8":"secret",
-                           "authorization":"secret","decision":"deny"})=={
-                               "kind":"policy.decision","request_id":"r","decision":"deny"}
-    assert audit_metadata({"kind":"raw.request","body":"secret"}) is None
-    assert audit_metadata(["not an object"]) is None
-
-
-def test_recent_file_evidence_without_content_match_cannot_earn_high():
-    index=EtwIndex(12,100)
-    index.consume({"kind":"etw.event","provider":FILE,"task":"Read","sequence":1,"timestamp_qpc":20,
-                   "header_pid":12,"header_tid":2,"opcode":67,"properties":{"FileName":"candidate.txt"}})
-    relation=index.correlate({"pid":12,"request_id":"r","captured_qpc":30,"qpc_frequency":10,
-                              "candidate_source_paths":[]})["source_relation"]
-    assert relation["confidence"]=="Medium" and "candidate.txt" in relation["candidate_source_paths"]
-    assert relation["byte_level_taint_proof"] is False
-
-
 def test_validation_does_not_certify_a_cleanup_kill_or_missing_denial(tmp_path):
     from transpect_trace.guard import BINARY_SHA256
     from transpect_trace.guard.validation import validate_run
@@ -205,27 +152,3 @@ def test_validation_does_not_certify_a_cleanup_kill_or_missing_denial(tmp_path):
     result=validate_run(tmp_path)["capabilities"][0]
     assert result["request_rejection"]["status"]=="not_verified"
     assert result["block_request_semantics"]["status"]=="not_verified"
-
-
-def test_child_pid_reuse_without_stop_does_not_keep_old_lineage():
-    index=EtwIndex(12,100)
-    event={"kind":"etw.event","provider":PROCESS,"task":"ProcessStart","sequence":1,
-           "timestamp_qpc":10,"header_pid":20,"header_tid":2,"opcode":1,
-           "properties":{"ProcessID":"20","ParentProcessID":"12","CreateTime":"123"}}
-    assert index.consume(event) is not None
-    assert index.consume({**event,"sequence":2,"timestamp_qpc":40,
-                          "properties":{"ProcessID":"20","ParentProcessID":"99","CreateTime":"456"}}) is None
-    assert 20 not in index.processes
-
-
-def test_missing_child_creation_time_downgrades_content_relation():
-    index=EtwIndex(12,100)
-    index.consume({"kind":"etw.event","provider":PROCESS,"task":"ProcessStart","sequence":1,
-                   "timestamp_qpc":10,"header_pid":20,"header_tid":2,"opcode":1,
-                   "properties":{"ProcessID":"20","ParentProcessID":"12"}})
-    index.consume({"kind":"etw.event","provider":FILE,"task":"Read","sequence":2,
-                   "timestamp_qpc":20,"header_pid":20,"header_tid":2,"opcode":67,
-                   "properties":{"FileName":"candidate.txt"}})
-    relation=index.correlate({"pid":12,"request_id":"r","captured_qpc":30,"qpc_frequency":10,
-                              "candidate_source_paths":["candidate.txt"]})["source_relation"]
-    assert relation["confidence"]=="Low"

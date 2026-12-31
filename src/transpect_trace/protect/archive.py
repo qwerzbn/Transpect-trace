@@ -23,16 +23,20 @@ import uuid
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .file_limits import LARGE_TEXT_MAX_BYTES, MODEL_REQUEST_MAX_BYTES, STANDARD_FILE_BYTES, file_byte_limit
 
-MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
+
+MAX_SNAPSHOT_BYTES = STANDARD_FILE_BYTES
 RETENTION_DAYS = 7
 MAX_RETENTION_RECORDS = 100_000
 RESIDENT_SERVICES = {"claude": "claude-guard", "codex": "desktop-guard"}
 ARCHIVE_KEY_FILE = "archive-key.dpapi"
+PLAINTEXT_KEY_FILE = "hmac-key.hex"
 _MAGIC = b"TTRACE-DLP-2\x00"
 _RECORD = re.compile(r"[0-9a-f]{32}\.enc")
 _PENDING = re.compile(r"\.[0-9a-f]{32}\.tmp")
 _RUN = re.compile(r"[0-9]{8}-[0-9]{6}")
+_SAFE_SUFFIX = re.compile(r"\.[a-z0-9]{1,12}\Z")
 _Identity = tuple[int, int, int, int, int]
 
 
@@ -273,10 +277,24 @@ class EncryptedRequestArchive:
         subkey = hmac.new(self.key, b"transpect.codex-collection/1.0", hashlib.sha256).digest()
         return hmac.new(subkey, data, hashlib.sha256).hexdigest()
 
-    def save(self, kind: str, payload: bytes, *, now: datetime | None = None) -> ArchiveReceipt:
+    def save(self, kind: str, payload: bytes, *, now: datetime | None = None,
+             filename: str | None = None, allow_large_model_request: bool = False) -> ArchiveReceipt:
         if kind not in {"model_request", "attachment", "tool_command"}:
             raise ValueError("unsupported snapshot kind")
-        if not isinstance(payload, bytes) or not 0 < len(payload) <= MAX_SNAPSHOT_BYTES:
+        if allow_large_model_request and kind != "model_request":
+            raise ValueError("large model request flag requires model_request kind")
+        limit = (MODEL_REQUEST_MAX_BYTES if kind == "model_request" and allow_large_model_request
+                 else MAX_SNAPSHOT_BYTES)
+        if filename is not None:
+            if (kind != "attachment" or not isinstance(filename, str)
+                    or not 1 <= len(filename) <= 255 or Path(filename).name != filename
+                    or any(ch in filename for ch in ("/", "\\", "\0", ":"))):
+                raise ValueError("invalid attachment snapshot filename")
+            limit = file_byte_limit(filename)
+        # Preserve a complete, named zero-byte attachment for inspection.
+        # A missing request or an anonymous empty payload is still invalid.
+        minimum = 0 if kind == "attachment" and filename is not None else 1
+        if not isinstance(payload, bytes) or not minimum <= len(payload) <= limit:
             raise ValueError("invalid snapshot size")
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:
@@ -284,18 +302,26 @@ class EncryptedRequestArchive:
         record_id = uuid.uuid4().hex
         receipt = ArchiveReceipt(record_id, kind, hashlib.sha256(payload).hexdigest(),
                                  len(payload), now.isoformat())
-        header = json.dumps(receipt.__dict__, separators=(",", ":")).encode("utf-8")
+        fields = vars(receipt).copy()
+        if len(payload) > MAX_SNAPSHOT_BYTES:
+            # Authenticate the exception without retaining the original file name.
+            if kind == "model_request":
+                fields["large_model_request"] = True
+            else:
+                fields["large_text"] = True
+        header = json.dumps(fields, separators=(",", ":")).encode("utf-8")
         nonce = secrets.token_bytes(12)
         # The digest and timestamp are sensitive metadata too: a plaintext
         # digest permits offline guesses of a short request or attachment.
         plaintext = len(header).to_bytes(2, "little") + header + payload
         ciphertext = AESGCM(self.key).encrypt(nonce, plaintext, _MAGIC)
-        frame = _MAGIC + nonce + ciphertext
+        del plaintext
         final = self.directory / f"{record_id}.enc"
         temporary = self.directory / f".{record_id}.tmp"
         try:
             with temporary.open("xb") as stream:
-                stream.write(frame)
+                stream.write(_MAGIC + nonce)
+                stream.write(ciphertext)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, final)
@@ -308,26 +334,41 @@ class EncryptedRequestArchive:
         if len(record_id) != 32 or any(c not in "0123456789abcdef" for c in record_id):
             raise ValueError("invalid record id")
         path = self.directory / f"{record_id}.enc"
-        if archive_entry(path).st_size > MAX_SNAPSHOT_BYTES + 8192:
+        frame_size = archive_entry(path).st_size
+        if frame_size > LARGE_TEXT_MAX_BYTES + 8192:
             raise ValueError("oversized archive record")
-        frame = path.read_bytes()
-        if not frame.startswith(_MAGIC) or len(frame) > MAX_SNAPSHOT_BYTES + 8192:
+        with path.open("rb") as stream:
+            frame = stream.read(frame_size + 1)
+        if not frame.startswith(_MAGIC) or len(frame) != frame_size:
             raise ValueError("invalid archive record")
         start = len(_MAGIC)
         nonce = frame[start:start + 12]
         ciphertext = frame[start + 12:]
+        del frame
         if len(nonce) != 12 or len(ciphertext) < 18:
             raise ValueError("truncated archive record")
         plaintext = AESGCM(self.key).decrypt(nonce, ciphertext, _MAGIC)
+        del ciphertext
         size = int.from_bytes(plaintext[:2], "little")
         if size > 4096:
             raise ValueError("invalid archive header")
         if len(plaintext) < 2 + size:
             raise ValueError("truncated archive record")
         header = plaintext[2:2 + size]
-        receipt = ArchiveReceipt(**json.loads(header))
+        fields = json.loads(header)
+        if not isinstance(fields, dict):
+            raise ValueError("invalid archive header")
+        large_text = fields.pop("large_text", False)
+        large_model_request = fields.pop("large_model_request", False)
+        receipt = ArchiveReceipt(**fields)
         if receipt.record_id != record_id:
             raise ValueError("archive record mismatch")
+        limit = (LARGE_TEXT_MAX_BYTES if large_text is True and receipt.kind == "attachment"
+                 else MODEL_REQUEST_MAX_BYTES if large_model_request is True and receipt.kind == "model_request"
+                 else MAX_SNAPSHOT_BYTES)
+        minimum = 0 if receipt.kind == "attachment" else 1
+        if not minimum <= len(plaintext) - (2 + size) <= limit:
+            raise ValueError("invalid snapshot size")
         payload = plaintext[2 + size:]
         if len(payload) != receipt.body_bytes or hashlib.sha256(payload).hexdigest() != receipt.body_sha256:
             raise ValueError("archive body mismatch")
@@ -466,3 +507,176 @@ class EncryptedRequestArchive:
         if dry_run:
             return len(plan.expired)
         return self.apply_retention(plan)
+
+
+def _plaintext_suffix(kind: str, payload: bytes, filename: str | None) -> str:
+    if filename is not None:
+        suffix = Path(filename).suffix.lower()
+        if _SAFE_SUFFIX.fullmatch(suffix) and suffix not in {".enc", ".tmp"}:
+            return suffix
+        return ".bin"
+    if kind in {"model_request", "tool_command"}:
+        if payload.lstrip()[:1] in (b"{", b"["):
+            return ".json"
+    if b"\x00" not in payload:
+        try:
+            payload.decode("utf-8")
+            return ".txt"
+        except UnicodeDecodeError:
+            pass
+    return ".bin"
+
+
+class PlaintextRequestArchive:
+    """Durable, unencrypted local snapshots stored directly as readable files.
+
+    Each snapshot writes the exact raw bytes to ``<record_id><ext>`` alongside
+    a UTF-8 JSON metadata sidecar ``<record_id>.meta.json``. No encryption or
+    DPAPI wrapping is applied. Callers must keep the archive directory out of
+    Git tracking and release artifacts.
+    """
+
+    def __init__(self, directory: Path, *, retention_days: int = RETENTION_DAYS,
+                 create: bool = True):
+        if type(retention_days) is not int or not 1 <= retention_days <= 365:
+            raise ValueError("invalid retention")
+        if type(create) is not bool:
+            raise ValueError("create must be boolean")
+        self.directory = Path(directory)
+        self.retention = timedelta(days=retention_days)
+        if create:
+            self.directory.mkdir(parents=True, exist_ok=True)
+        archive_entry(self.directory, directory=True)
+        self.key = self._load_key(create=create)
+
+    def _load_key(self, *, create: bool) -> bytes:
+        path = self.directory / PLAINTEXT_KEY_FILE
+        if not create or path.exists():
+            info = archive_entry(path)
+            if not 0 < info.st_size <= 256:
+                raise ValueError("invalid plaintext archive key file")
+            key = bytes.fromhex(path.read_text(encoding="ascii").strip())
+        else:
+            candidate = secrets.token_bytes(32)
+            encoded = (candidate.hex() + "\n").encode("ascii")
+            try:
+                with path.open("xb") as stream:
+                    stream.write(encoded)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                key = candidate
+            except FileExistsError:
+                return self._load_key(create=False)
+        if len(key) != 32:
+            raise ValueError("invalid archive key")
+        return key
+
+    def keyed_digest(self, data: bytes) -> str:
+        subkey = hmac.new(self.key, b"transpect.codex-collection/1.0", hashlib.sha256).digest()
+        return hmac.new(subkey, data, hashlib.sha256).hexdigest()
+
+    def save(self, kind: str, payload: bytes, *, now: datetime | None = None,
+             filename: str | None = None, allow_large_model_request: bool = False) -> ArchiveReceipt:
+        if kind not in {"model_request", "attachment", "tool_command"}:
+            raise ValueError("unsupported snapshot kind")
+        if allow_large_model_request and kind != "model_request":
+            raise ValueError("large model request flag requires model_request kind")
+        limit = (MODEL_REQUEST_MAX_BYTES if kind == "model_request" and allow_large_model_request
+                 else MAX_SNAPSHOT_BYTES)
+        if filename is not None:
+            if (kind != "attachment" or not isinstance(filename, str)
+                    or not 1 <= len(filename) <= 255 or Path(filename).name != filename
+                    or any(ch in filename for ch in ("/", "\\", "\0", ":"))):
+                raise ValueError("invalid attachment snapshot filename")
+            limit = file_byte_limit(filename)
+        minimum = 0 if kind == "attachment" and filename is not None else 1
+        if not isinstance(payload, bytes) or not minimum <= len(payload) <= limit:
+            raise ValueError("invalid snapshot size")
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            raise ValueError("snapshot time must be timezone-aware")
+        record_id = uuid.uuid4().hex
+        receipt = ArchiveReceipt(record_id, kind, hashlib.sha256(payload).hexdigest(),
+                                 len(payload), now.isoformat())
+        payload_name = f"{record_id}{_plaintext_suffix(kind, payload, filename)}"
+        payload_final = self.directory / payload_name
+        payload_tmp = self.directory / f".{record_id}.payload.tmp"
+        meta = vars(receipt).copy()
+        meta["payload_file"] = payload_name
+        if filename is not None:
+            meta["filename"] = filename
+        if len(payload) > MAX_SNAPSHOT_BYTES:
+            if kind == "model_request":
+                meta["large_model_request"] = True
+            else:
+                meta["large_text"] = True
+        meta_bytes = (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        meta_final = self.directory / f"{record_id}.meta.json"
+        meta_tmp = self.directory / f".{record_id}.meta.tmp"
+        payload_written = False
+        try:
+            with payload_tmp.open("xb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(payload_tmp, payload_final)
+            payload_written = True
+            with meta_tmp.open("xb") as stream:
+                stream.write(meta_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(meta_tmp, meta_final)
+        except Exception:
+            payload_tmp.unlink(missing_ok=True)
+            meta_tmp.unlink(missing_ok=True)
+            if payload_written:
+                payload_final.unlink(missing_ok=True)
+            raise
+        return receipt
+
+    def _decode(self, record_id: str) -> tuple[ArchiveReceipt, bytes]:
+        if len(record_id) != 32 or any(c not in "0123456789abcdef" for c in record_id):
+            raise ValueError("invalid record id")
+        meta_path = self.directory / f"{record_id}.meta.json"
+        meta_size = archive_entry(meta_path).st_size
+        if meta_size > 8192:
+            raise ValueError("invalid archive header")
+        fields = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(fields, dict):
+            raise ValueError("invalid archive header")
+        payload_file = fields.pop("payload_file", None)
+        fields.pop("filename", None)
+        large_text = fields.pop("large_text", False)
+        large_model_request = fields.pop("large_model_request", False)
+        if (not isinstance(payload_file, str) or Path(payload_file).name != payload_file
+                or not payload_file.startswith(f"{record_id}.")
+                or payload_file == f"{record_id}.meta.json"
+                or any(ch in payload_file for ch in ("/", "\\", "\0", ":"))):
+            raise ValueError("invalid archive payload file")
+        receipt = ArchiveReceipt(**fields)
+        if receipt.record_id != record_id:
+            raise ValueError("archive record mismatch")
+        limit = (LARGE_TEXT_MAX_BYTES if large_text is True and receipt.kind == "attachment"
+                 else MODEL_REQUEST_MAX_BYTES if large_model_request is True and receipt.kind == "model_request"
+                 else MAX_SNAPSHOT_BYTES)
+        minimum = 0 if receipt.kind == "attachment" else 1
+        payload_path = self.directory / payload_file
+        size = archive_entry(payload_path).st_size
+        if not minimum <= size <= limit:
+            raise ValueError("invalid snapshot size")
+        with payload_path.open("rb") as stream:
+            payload = stream.read(size + 1)
+        if (len(payload) != size or len(payload) != receipt.body_bytes
+                or hashlib.sha256(payload).hexdigest() != receipt.body_sha256):
+            raise ValueError("archive body mismatch")
+        return receipt, payload
+
+    def read(self, record_id: str) -> tuple[ArchiveReceipt, bytes]:
+        receipt, payload = self._decode(record_id)
+        saved_at = datetime.fromisoformat(receipt.saved_at)
+        now = datetime.now(timezone.utc)
+        if saved_at.tzinfo is None or saved_at > now:
+            raise ValueError("invalid archive record time")
+        if saved_at <= now - self.retention:
+            raise ValueError("archive record expired")
+        return receipt, payload

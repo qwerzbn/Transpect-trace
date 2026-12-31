@@ -9,6 +9,30 @@ permissions:
   contents: read
 
 jobs:
+  monitor:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - run: npm run build
+      - name: Verify the checked-in monitor matches the build
+        run: |
+          git ls-files --error-unmatch -- static/index.html static/mark.svg static/app.js static/app.css
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (git status --porcelain --untracked-files=all -- static) {
+            throw 'Run npm run build in web/ and commit the updated static files.'
+          }
+
   checks:
     runs-on: windows-latest
     timeout-minutes: 20
@@ -18,7 +42,7 @@ jobs:
         with:
           version: "0.12.18"
       - name: Install locked development dependencies
-        run: uv sync --locked --dev --extra observe --extra tui --extra python-protect --extra guard-probe --extra claude-proxy --extra native-build --extra claude-adapt
+        run: uv sync --locked --dev --extra observe --extra tui --extra python-protect --extra guard-probe --extra native-build --extra claude-adapt
       - name: Check dependency lock and environment
         run: |
           uv lock --check

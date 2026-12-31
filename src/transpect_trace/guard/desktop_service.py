@@ -29,12 +29,14 @@ import threading
 import time
 from typing import Callable
 
+from ..protect.request_budget import DEFAULT_REQUEST_LIMITS
 from . import hub
 from .atomic_json import write_json
-from .policy_sources import policy_sources
+from .policy_sources import LOCAL_HOOK_BOUNDARY, policy_sources
 
 
 ROOT = Path(__file__).resolve().parents[3]
+ARTIFACTS_DIR = ROOT / "artifacts"
 PIN_DIR = ROOT / "deploy" / "desktop-guard"
 BUILD_DIR = ROOT / "build" / "desktop-guard"
 STATE_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "TranspectTrace" / "desktop-guard"
@@ -408,7 +410,7 @@ def compile_defines(pin: dict) -> list[str]:
 
 def native_digest(root: Path = ROOT) -> dict[str, str]:
     """Every file the DLL is compiled from, including headers."""
-    files = [root / GUARD_SOURCE, *sorted(
+    files = [root / GUARD_SOURCE, root / "native/guard/upload_wait.h", *sorted(
         path for path in (root / THIRD_PARTY).rglob("*")
         if path.is_file() and path.suffix in (".c", ".h"))]
     return {path.relative_to(root).as_posix(): normalized_sha256(path) for path in files}
@@ -737,6 +739,8 @@ class BackendStatus:
         row = vars(self).copy()
         pin = pins.get(row["binary_sha256"])
         row["model_verified"] = False
+        # A model decision is not evidence of the desktop's file-send path.
+        row["chat_upload_verified"] = False
         if row["state"] == "PROTECTED":
             # The lab/controller protocol predates independent egress checks.
             row["state"] = "HOOK_READY_LIMITED"
@@ -749,6 +753,15 @@ class BackendStatus:
         return row
 
 
+def record_tool_decision(status, row: dict) -> bool:
+    """Count tool launches independently of model and network requests."""
+    allowed = row["decision"] == "allow"
+    status.tools_allowed += allowed
+    status.tools_denied += not allowed
+    status.last_decision = datetime.now().strftime("%H:%M:%S")
+    return allowed
+
+
 class _DecisionLog:
     """Wraps the shared engine for one backend and reports each decision."""
 
@@ -759,17 +772,23 @@ class _DecisionLog:
         self._on_tool = on_tool
         self.policy = engine.policy
         self.concurrent_safe = getattr(engine, "concurrent_safe", False)
+        self.request_limits = getattr(engine, "request_limits", DEFAULT_REQUEST_LIMITS)
 
     def _tool_exec(self, request):
         """Decide a process creation; any failure denies it."""
         from ..protect import tool_exec
         from .policy import GuardDecision
+
+        def deny(reason):
+            return {"schema": tool_exec.SCHEMA, "decision": "deny", "reason": reason,
+                    "rules": [], "application": "", "sensitive_files": [],
+                    "network_boundary_enforced": False}
+
         try:
-            row = tool_exec.decide(self._engine.gate, request.payload_utf8)
+            row = (tool_exec.decide(self._engine.gate, request.payload_utf8)
+                   if request.completeness == "complete" else deny("INCOMPLETE_CONTENT"))
         except Exception as error:
-            row = {"schema": tool_exec.SCHEMA, "decision": "deny",
-                   "reason": f"TOOL_EXEC_CHECK_FAILED_{type(error).__name__}", "rules": [],
-                   "application": "", "sensitive_files": []}
+            row = deny(f"TOOL_EXEC_CHECK_FAILED_{type(error).__name__}")
         allowed = row["decision"] == "allow"
         row = {**row, "kind": request.kind, "request_id": request.request_id,
                "guard_session_id": request.guard_session_id}
@@ -791,12 +810,14 @@ class _DecisionLog:
             rules = sorted({rule for record in (result.records if result else ())
                             if record.get("actionable_decision") not in (None, "ALLOW")
                             for rule in record.get("matched_rule_ids") or ()})
-            self._on_decision(request, decision, rules,
-                              (time.perf_counter() - began) * 1000)
         elif request.kind == "network.egress":
             rules = list((row or {}).get("matched_rule_ids") or ())
-            self._on_decision(request, decision, rules,
-                              (time.perf_counter() - began) * 1000)
+        else:
+            return decision, row
+        # Partial matches remain in the audit. The live log must show why inspection failed.
+        if (row or {}).get("actual_action") in {"REJECT", "TIMEOUT"}:
+            rules = []
+        self._on_decision(request, decision, rules, (time.perf_counter() - began) * 1000)
         return decision, row
 
 
@@ -832,11 +853,7 @@ class BackendController(threading.Thread):
 
     def _tool(self, row: dict) -> None:
         status = self.status
-        allowed = row["decision"] == "allow"
-        status.tools_allowed += allowed
-        status.tools_denied += not allowed
-        status.last_decision = datetime.now().strftime("%H:%M:%S")
-        if allowed:
+        if record_tool_decision(status, row):
             return  # process launches are frequent; only denials are printed
         files = f"  文件：{', '.join(row['sensitive_files'])}" if row.get("sensitive_files") else ""
         rules = ", ".join(row.get("rules") or ()) or row["reason"]
@@ -867,6 +884,7 @@ class BackendController(threading.Thread):
             pipe = PipeServer(pid, engine, self.run_dir / f"native-audit-{pid}.jsonl",
                               client_sid=self.details["user_sid"])
             pipe.desktop_history_wire = True
+            pipe.desktop_deny_reason = True
             pipe.start()
             lease.acquire()
             # A backend that is still starting or already exiting can refuse
@@ -951,10 +969,12 @@ def create_desktop_engine(config):
 class Supervisor:
     _ADAPT_FAIL_COOLDOWN_S = 120.0
 
-    def __init__(self, *, state_dir: Path = STATE_DIR, pins_dir: Path = PIN_DIR,
+    def __init__(self, *, state_dir: Path | None = None, pins_dir: Path = PIN_DIR,
+                 artifacts_dir: Path | None = None,
                  poll_seconds: float = 0.25, log: Callable[[str], None] = print,
                  deep_adapt: bool | None = None):
-        self.state_dir, self.poll, self.log = Path(state_dir), poll_seconds, log
+        self.state_dir = Path(STATE_DIR if state_dir is None else state_dir)
+        self.poll, self.log = poll_seconds, log
         self.local_pins_dir = self.state_dir / "pins"
         self.pins = load_pins(pins_dir, self.local_pins_dir)
         self.hashes = ImageHashCache()
@@ -965,12 +985,19 @@ class Supervisor:
         self._adapt_failed: dict[str, tuple[float, str]] = {}
         self.seen_packages: set[str] = set()
         self.backends: dict[tuple[int, int], BackendStatus] = {}
+        self.boundary_ready, self.boundary_reason = False, "工具出口未独立验收"
         self.controllers: dict[tuple[int, int], BackendController] = {}
         self.dlls: dict[str, Path] = {}
         self.stop = threading.Event()
         self.k = _kernel()
         self.started = datetime.now()
-        self.run_dir = self.state_dir / "runs" / self.started.strftime("%Y%m%d-%H%M%S")
+        run_name = self.started.strftime("%Y%m%d-%H%M%S")
+        if artifacts_dir is not None:
+            self.run_dir = Path(artifacts_dir) / "codex" / run_name
+        elif state_dir is None:
+            self.run_dir = ARTIFACTS_DIR / "codex" / run_name
+        else:
+            self.run_dir = self.state_dir / "runs" / run_name
 
     def _start_deep_adapt(
         self, image: Path, sha: str, package_full_name: str | None = None,
@@ -1045,7 +1072,8 @@ class Supervisor:
         config = GateConfig(mode="enforce", archive_directory=self.run_dir / "archive",
                             audit_file=self.run_dir / "audit.jsonl", registration_directory=None,
                             review_override_ttl_seconds=0,
-                            collection_file=self.run_dir / "collection.jsonl")
+                            collection_file=self.run_dir / "collection.jsonl",
+                            plaintext_archive=True)
         self.engine = create_desktop_engine(config)
         self.results: dict = {}
         collect = self.engine.collector.collect
@@ -1208,6 +1236,9 @@ class Supervisor:
         self.log(f"[Codex {pid}] 发现 Codex {pin['codex_desktop_version']}，正在接入…")
         controller.start()
 
+    def _refresh_egress(self) -> None:
+        self.boundary_ready, self.boundary_reason = LOCAL_HOOK_BOUNDARY
+
     def state(self) -> dict:
         with self.adapt_lock:
             pins_snapshot = self.pins.copy()
@@ -1226,7 +1257,8 @@ class Supervisor:
                                             if "derived_from" in p or "auto_adapted" in p}),
                 "adapting": adapting,
                 "coverage": {"ready": verified, "reason": reason},
-                "egress": {"ready": False, "reason": "工具出口未独立验收"},
+                "chat_upload": {"ready": False, "reason": "聊天窗口附件发送前检测与阻断尚未验收"},
+                "egress": {"ready": self.boundary_ready, "reason": self.boundary_reason},
                 "backends": backends}
 
     def run(self) -> None:
@@ -1263,6 +1295,7 @@ class Supervisor:
                     self._watch_packages()
                     last_packages = time.monotonic()
                 if time.monotonic() - last_write >= 1:
+                    self._refresh_egress()
                     _write_state(state_file, self.state())
                     last_write = time.monotonic()
                 time.sleep(self.poll)

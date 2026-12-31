@@ -1,6 +1,6 @@
 """Codex desktop guard: start, stop, status, build, install, uninstall.
 
-Usually run through ./start.sh. `start` stays in the foreground and prints each
+Usually run through ./scripts/start.sh. `start` stays in the foreground and prints each
 decision; Ctrl+C or closing the window stops the guard in a controlled way, after
 which Codex requests pass again. A killed or crashed guard leaves attached Codex
 backends denying requests until the guard is started again.
@@ -38,7 +38,14 @@ def _file_log(message: str) -> None:
 def start(background: bool) -> int:
     log = _file_log if background else _console_log
     if not hub.service_enabled("codex"):
-        log("Codex 防护已手动关闭，未启动。请使用 guard-service.bat enable codex 显式启用。")
+        log("Codex 防护已手动关闭，未启动。请使用 scripts\\guard-service.bat enable codex 显式启用。")
+        return 2
+    if hub.mutex_running(svc.SUPERVISOR_MUTEX, uncertain_is_running=True):
+        current = hub.current_service("codex", running=True)
+        log(f"已有守护或无法确认独占状态，跳过重复启动。当前状态 {current['status']}")
+        return 0 if current["status"] == "PROTECTED" else 2
+    if reason := hub.desktop_update_blocker():
+        log(reason)
         return 2
     supervisor = svc.Supervisor(log=log)
     done = threading.Event()
@@ -77,7 +84,7 @@ def status() -> int:
     service = hub.service_snapshot("codex", state, running=hub.mutex_running(svc.SUPERVISOR_MUTEX),
                                    enabled=hub.service_enabled("codex"))
     print(f"Codex 防护   {service['status']}")
-    for key, title in (("coverage", "模型路径"), ("egress", "工具出口")):
+    for key, title in (("coverage", "模型路径"), ("chat_upload", "聊天附件"), ("egress", "工具出口")):
         print(f"{title}   {service[key]['reason']}")
     if service["status"] in {"OFFLINE", "DISABLED", "STOPPING", "STARTING", "STALE"}:
         return 1
@@ -120,16 +127,21 @@ def build() -> int:
     # Repository pins plus those this machine derived automatically (tier 1).
     pins = svc.load_pins(svc.PIN_DIR, svc.STATE_DIR / "pins")
     hashes = svc.ImageHashCache()
-    built = 0
+    built = set()
     for backend in svc.installed_backends():
         pin = pins.get(hashes.sha256(str(backend)))
         if pin:
-            print(svc.ensure_dll(pin, backend))
-            built += 1
+            output = svc.ensure_dll(pin, backend)
+            print(output)
+            built.add(Path(output).resolve())
     if not built:
         versions = ", ".join(sorted(p["codex_desktop_version"] for p in pins.values()))
         print(f"未找到受支持的 Codex 后端（支持：{versions}）")
         return 1
+    from transpect_trace.guard.build_cleanup import clean_desktop_builds
+    for entry in clean_desktop_builds(ROOT, apply=True, built=built):
+        if entry["action"] != "keep":
+            print(f"构建清理  {entry['path']}  {entry['action']}")
     return 0
 
 

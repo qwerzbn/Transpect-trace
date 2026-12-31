@@ -184,7 +184,7 @@ def test_policy_filtering_cannot_reintroduce_a_filtered_field(config):
     filtered = CodexHookGate(replace(config, advisory_rule_ids=config.advisory_rule_ids | {"CN_NAME"}))
     text = _NAME + " " + _ADDRESS
     verdict = engine.inspect_text(text)
-    assert CodexHookGate(config).actionable(verdict) == "REVIEW"
+    assert CodexHookGate(config).actionable(verdict) == "BLOCK"
     assert filtered.actionable(verdict) == "ALLOW"
     assert filtered.actionable(engine.inspect_text(text + "\napi_key=" + _TOKEN)) == "BLOCK"
 
@@ -192,7 +192,7 @@ def test_policy_filtering_cannot_reintroduce_a_filtered_field(config):
 def test_window_reuse_keeps_record_boundaries_after_a_local_edit(gate):
     engine = ContentDLPEngine(window_cache=WindowEvidenceCache(hmac_key=_KEY), window_target_chars=4096)
     pad = "An ordinary planning note about release windows and activity counts.\n\n" * 173
-    cases = [(" ", "REVIEW"), ("\n", "ALLOW"), (" ", "REVIEW")]
+    cases = [(" ", "BLOCK"), ("\n", "ALLOW"), (" ", "BLOCK")]
     for scan, (separator, expected) in enumerate(cases):
         timings = {}
         value = pad + _NAME + separator + _ADDRESS + "\n\n" + pad

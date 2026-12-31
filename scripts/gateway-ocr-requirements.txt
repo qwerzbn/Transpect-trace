@@ -1,0 +1,10 @@
+# Optional Windows-only local benchmark. Install via uv run --with-requirements.
+pillow==13.0.0
+pypdfium2==5.15.2
+winrt-Windows.Media.Ocr==4!10.0.28000.3231
+winrt-Windows.Graphics.Imaging==4!10.0.28000.3231
+winrt-Windows.Globalization==4!10.0.28000.3231
+winrt-Windows.Foundation==4!10.0.28000.3231
+winrt-Windows.Foundation.Collections==4!10.0.28000.3231
+winrt-Windows.Storage.Streams==4!10.0.28000.3231
+rapidocr-onnxruntime==1.4.4

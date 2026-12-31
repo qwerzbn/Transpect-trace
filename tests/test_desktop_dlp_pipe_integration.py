@@ -117,7 +117,7 @@ def test_pipe_gate_archives_before_reply_and_denies_review_block_and_unknown_ref
             receipt, archived_body = archive.read(row["archive_record_id"])
             assert receipt.kind == "model_request"
             assert archived_body == request.payload_utf8.encode("utf-8")
-        assert inspection_results == ["ALLOW", "BLOCK", "REVIEW"]
+        assert inspection_results == ["ALLOW", "BLOCK", "BLOCK"]
         audit_text = audit.read_text(encoding="utf-8")
         assert "FakeSecret12345" not in audit_text
         assert "123-45-6789" not in audit_text

@@ -21,7 +21,7 @@ def test_batch_launch_bootstraps_locked_project_and_forwards_arguments(tmp_path)
     project = tmp_path / "project with spaces"
     scripts = project / "scripts"
     scripts.mkdir(parents=True)
-    shutil.copyfile(hub.ROOT / "guard-service.bat", project / "guard-service.bat")
+    shutil.copyfile(hub.ROOT / "scripts" / "guard-service.bat", scripts / "guard-service.bat")
     (project / "pyproject.toml").write_text(
         '[project]\nname = "launcher-fixture"\nversion = "0.1.0"\n'
         'requires-python = ">=3.12"\n[project.optional-dependencies]\n'
@@ -36,7 +36,7 @@ def test_batch_launch_bootstraps_locked_project_and_forwards_arguments(tmp_path)
     subprocess.run([uv, "lock", "--quiet"], cwd=project, env=env, check=True, timeout=30)
 
     def invoke(*args):
-        return subprocess.run([env["COMSPEC"], "/d", "/c", "call", str(project / "guard-service.bat"), *args],
+        return subprocess.run([env["COMSPEC"], "/d", "/c", "call", str(scripts / "guard-service.bat"), *args],
                               cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
 
     lock = project / "uv.lock"

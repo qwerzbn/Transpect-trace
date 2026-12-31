@@ -1,4 +1,5 @@
 .venv/
+/web/node_modules/
 .idea/
 .vscode/
 .ruff_cache/
@@ -13,11 +14,14 @@ htmlcov/
 dist/
 build/
 runs/
+artifacts/
 *.pyc
 /reports/qa_render*/
 /deploy/frida/*.so
 /deploy/validation/local-evidence.json
 /reports/
+# Project-local test hooks may contain machine-specific absolute paths.
+/.codex/hooks.json
 # Per-machine MCP workbench, excluded from the public release inventory.
 /.mcp.json
 /scripts/local_workbench_mcp.py

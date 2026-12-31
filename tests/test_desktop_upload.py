@@ -11,8 +11,9 @@ import pytest
 
 from transpect_trace.guard.desktop_upload import (
     MAX_UPLOAD_BYTES, SCHEMA, DesktopUploadPipe, _configure_upload_winapi,
-    decide_upload_event, parse_upload_header,
+    decide_upload_event, parse_upload_header, upload_audit_record,
 )
+from transpect_trace.protect.file_limits import LARGE_TEXT_MAX_BYTES
 
 
 SUBJECT = {"pid": 42, "creation_filetime": 123456789}
@@ -27,6 +28,40 @@ def header(payload: bytes, *, kind="upload.bytes") -> dict:
 
 def parse(value: dict) -> dict:
     return parse_upload_header(json.dumps(value).encode(), subject=SUBJECT)
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("public", "ALLOW"), ("sensitive", "BLOCK"), ("empty", "REJECT"),
+    ("mismatch", "REJECT"), ("incomplete", "REJECT"), ("broken", "REJECT"),
+    ("timeout", "TIMEOUT"), ("exception", "REJECT"),
+])
+def test_local_attachment_audit_distinguishes_actions_without_contents(tmp_path, case, expected):
+    from transpect_trace.protect.archive import EncryptedRequestArchive
+    from transpect_trace.protect.desktop_bridge import DesktopDLPBridge
+    from transpect_trace.protect.content_dlp import DLPVerdict
+
+    data = {"public": b"Meeting next Monday.", "empty": b"",
+            "sensitive": b"password=FakeSecret12345"}.get(case, b"synthetic fixture")
+    envelope = parse(header(data) | {"filename": "only-local.txt"})
+    body = data[:-1] if case == "incomplete" else b"x" * len(data) if case == "mismatch" else data
+    bridge = DesktopDLPBridge(SUBJECT, EncryptedRequestArchive(tmp_path / "archive"))
+    if case in {"broken", "timeout", "exception"}:
+        def failed(*args, **kwargs):
+            if case == "exception":
+                raise ValueError("private parser details")
+            return DLPVerdict.failed(timed_out=case == "timeout")
+        bridge.dlp.inspect_file_bytes = failed
+    evidence = {}
+    reply = decide_upload_event(envelope, body, bridge, evidence=evidence)
+    row = upload_audit_record(envelope, reply, evidence, 12.1)
+    assert (reply["decision"] == "allow") == (expected == "ALLOW")
+    assert (reply["approval_id"] in bridge._pending) == (expected == "ALLOW")
+    assert row["actual_action"] == expected and row["elapsed_ms"] == 12.1
+    assert bool(row["matched_rule_ids"]) == (expected == "BLOCK")
+    assert row["source_sha256"] == (None if case == "incomplete" else hashlib.sha256(body).hexdigest())
+    assert row["body_sha256"] == hashlib.sha256(data).hexdigest()
+    assert not any(s in json.dumps(row) for s in
+                   ("only-local.txt", "FakeSecret12345", "private parser details", "synthetic fixture"))
 
 
 def test_exact_complete_bytes_are_scanned_before_allow():
@@ -100,6 +135,22 @@ def test_size_identity_and_unknown_metadata_fail_closed():
         parse(header(body) | {"file_path": "C:\\secret.txt"})
     with pytest.raises(ValueError, match="inspection limit"):
         parse(header(body) | {"body_bytes": MAX_UPLOAD_BYTES + 1})
+
+
+@pytest.mark.parametrize("name", ["notes.TXT", "events.jsonl"])
+def test_only_named_text_uploads_can_use_extended_budget(name):
+    from transpect_trace.guard.desktop_upload import _upload_seconds
+    request = header(b"a") | {"filename": name, "body_bytes": LARGE_TEXT_MAX_BYTES}
+    assert _upload_seconds(parse(request)) == 120
+    assert _upload_seconds(parse(request | {"body_bytes": MAX_UPLOAD_BYTES})) == 5
+    assert _upload_seconds(parse(header(b"a") | {"filename": "report.pdf"})) == 60
+    with pytest.raises(ValueError, match="inspection limit"):
+        parse(request | {"body_bytes": LARGE_TEXT_MAX_BYTES + 1})
+    with pytest.raises(ValueError, match="shape"):
+        parse(request | {"timeout": 500})
+    for other in ("report.pdf", "notes.txt.zip", "a.json", "a.csv"):
+        with pytest.raises(ValueError, match="inspection limit"):
+            parse(request | {"filename": other})
 
 
 def test_duplicate_upload_header_key_is_rejected_before_scanning():
@@ -210,5 +261,9 @@ def test_upload_pipe_loopback_waits_for_complete_bytes(tmp_path, monkeypatch):
                 k.CloseHandle(client)
         assert bridge.data == ("sample.docx", b"benign bytes")
         assert not pipe.errors
+        ready, scanned = [json.loads(line) for line in pipe.audit.read_text("utf-8").splitlines()]
+        assert ready["actual_action"] is None and scanned["actual_action"] == "ALLOW"
+        assert scanned["source_sha256"] == hashlib.sha256(b"benign bytes").hexdigest()
+        assert "sample.docx" not in json.dumps(scanned) and "benign bytes" not in json.dumps(scanned)
     finally:
         pipe.close()

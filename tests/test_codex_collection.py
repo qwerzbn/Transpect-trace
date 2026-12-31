@@ -16,7 +16,8 @@ from transpect_trace.protect import collection  # noqa: E402
 from transpect_trace.protect.archive import ArchiveReceipt, EncryptedRequestArchive  # noqa: E402
 from transpect_trace.protect.content_dlp import DLPVerdict  # noqa: E402
 
-from probe_codex_hook_coverage import FAKE_KEY, MARKER  # noqa: E402
+MARKER = "TTRACE_SYNTHETIC_MARKER_5521"
+FAKE_KEY = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
 
 needs_dpapi = pytest.mark.skipif(os.name != "nt",
                                  reason="the encrypted archive requires Windows DPAPI")

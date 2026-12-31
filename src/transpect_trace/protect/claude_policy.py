@@ -1,4 +1,4 @@
-"""Content policy shared by the Claude Code in-process and proxy transports."""
+"""Content policy for the Claude Code in-process Hook."""
 from __future__ import annotations
 
 import os
@@ -28,6 +28,7 @@ def create_claude_engine(
     semantic_thresholds_file: Path | None = None,
     semantic_runtime: SemanticRuntime | None = None,
     enable_window_cache: bool = True,
+    plaintext_archive: bool = False,
 ) -> NativeCollectionEngine:
     """Deny sensitive turns and allow verified history recovery on later turns.
 
@@ -39,6 +40,7 @@ def create_claude_engine(
     """
     from .codex_hook_gate import GateConfig
     from .native_collection import NativeCollectionEngine
+    from .request_budget import CLAUDE_REQUEST_LIMITS
 
     resolved_content_index = (
         content_index_file
@@ -96,9 +98,11 @@ def create_claude_engine(
         semantic_backend=resolved_backend,
         semantic_thresholds_file=resolved_thresholds,
         enable_window_cache=enable_window_cache,
+        plaintext_archive=plaintext_archive,
     )
     engine = NativeCollectionEngine(
         config,
+        request_limits=CLAUDE_REQUEST_LIMITS,
         archive_full_body=True,
         shared_request_archive=True,
         allowed_formats=frozenset({"anthropic_messages"}),

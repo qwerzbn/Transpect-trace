@@ -13,7 +13,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "runs/desktop-vm/guest-media/desktop-demo-source.zip"
-DIRECTORIES = ("src", "scripts", "native", "tests", "docs")
+DIRECTORIES = ("src", "scripts", "native", "tests", "docs", "web/static")
 ROOT_FILES = ("pyproject.toml", "uv.lock", "README.md", ".gitattributes")
 
 
